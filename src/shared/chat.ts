@@ -137,7 +137,7 @@ const ALIASES: Record<string, ChatAgentId[]> = {
 export const MENTIONS = Object.keys(ALIASES);
 
 /** 별칭 그대로이거나, 별칭 뒤에 한글 조사가 붙은 경우(@claude한테, @gpt랑) */
-function resolveAlias(word: string): ChatAgentId[] {
+export function resolveAlias(word: string): ChatAgentId[] {
   if (ALIASES[word]) return ALIASES[word];
   const alias = MENTIONS.filter((a) => word.startsWith(a) && /^[\p{Script=Hangul}]+$/u.test(word.slice(a.length))).sort((a, b) => b.length - a.length)[0];
   return alias ? ALIASES[alias]! : [];
