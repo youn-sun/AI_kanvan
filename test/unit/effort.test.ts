@@ -3,6 +3,7 @@ import { claudeAdapter } from '../../src/adapters/claude';
 import { codexAdapter } from '../../src/adapters/codex';
 import { withEffort } from '../../src/orchestra/acp';
 import { parseCodexModels } from '../../src/orchestra/models';
+import { isUnsupportedModelError, modelMissing } from '../../src/shared/chat';
 import { effortLevels } from '../../src/shared/chat';
 
 const base = { prompt: 'p', cwd: '/repo', readOnly: false, addDirs: [] as string[] };
@@ -29,5 +30,20 @@ describe('effort', () => {
     const [codex] = parseCodexModels(JSON.stringify({ models: [{ slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, 'weird'] }] }));
     expect(codex).toMatchObject({ family: 'Luna', version: '6', efforts: ['low', 'medium'] });
     expect(effortLevels('codex', codex)).toEqual(['low', 'medium']);
+  });
+});
+
+describe('stale Codex model', () => {
+  const models = [{ id: 'gpt-6-luna', label: 'Luna 6' }];
+  it('flags a Codex model the account no longer offers', () => {
+    expect(modelMissing({ id: 'codex', model: 'gpt-6.2-sol', models })).toBe(true);
+    expect(modelMissing({ id: 'codex', model: 'gpt-6-luna', models })).toBe(false);
+    expect(modelMissing({ id: 'codex', model: undefined, models })).toBe(false);
+    expect(modelMissing({ id: 'codex', model: 'x', models: [] })).toBe(false);
+    expect(modelMissing({ id: 'claude', model: 'opus', models })).toBe(false);
+  });
+  it('recognises the unsupported-model error', () => {
+    expect(isUnsupportedModelError("The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.")).toBe(true);
+    expect(isUnsupportedModelError('network error')).toBe(false);
   });
 });

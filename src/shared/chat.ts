@@ -110,6 +110,19 @@ export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const isEffort = (v: unknown): v is Effort => typeof v === 'string' && (EFFORTS as string[]).includes(v);
 
 /** 에이전트가 받는 생각 깊이. Codex는 모델 목록의 값을 쓰고, Cursor는 모든 모델에 공통인 세 단계만 연다 */
+/**
+ * 고른 모델이 지금 목록에 없는가. Codex만 본다: 목록이 계정에서 쓸 수 있는 모델 전부라서,
+ * 로그인을 바꾸면 예전에 고른 모델이 사라진다. Claude는 별칭, Cursor는 이름에 설정이 붙어 목록과 어긋날 수 있다.
+ */
+export function modelMissing(info: { id: ChatAgentId; model?: string; models: ChatModelOption[] } | undefined): boolean {
+  return !!info && info.id === 'codex' && !!info.model && info.models.length > 0 && !info.models.some((m) => m.id === info.model);
+}
+
+/** 계정에서 쓸 수 없는 모델이라는 오류인가 (Codex: "The 'x' model is not supported when using Codex with a ChatGPT account.") */
+export function isUnsupportedModelError(message: string): boolean {
+  return /model\b[^\n]*\bnot supported\b|unsupported model|model[^\n]*does not exist/i.test(message);
+}
+
 export function effortLevels(agent: ChatAgentId, model: ChatModelOption | undefined): Effort[] {
   if (agent === 'cursor') return ['low', 'medium', 'high'];
   if (agent === 'codex') return model?.efforts?.length ? model.efforts : ['low', 'medium', 'high', 'xhigh'];

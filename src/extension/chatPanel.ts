@@ -316,7 +316,8 @@ export class ChatPanel implements vscode.Disposable {
   }
 
   private modelList(id: ChatAgentId, binary: string | undefined): Promise<ChatModelOption[]> {
-    let list = this.catalog.get(id);
+    // Codex 목록은 파일 하나라 매번 읽는다: 다시 로그인하면 쓸 수 있는 모델이 바뀐다.
+    let list = id === 'codex' ? undefined : this.catalog.get(id);
     if (!list) {
       list = listModels(id, binary).catch(() => []);
       // 빈 목록(로그인 전 등)은 다음에 다시 읽는다.

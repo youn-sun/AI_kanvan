@@ -3,7 +3,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { AgentUsage } from '../../core/runs';
-import { AGENT_NAMES, IMAGE_MIMES, MAX_IMAGE_BYTES, CHAT_MODES, chatImages, chatModeOf, effortLevels, orderForPermissions, parseMentions, type ChatAgentId, type ChatMode, type ChatAgentInfo, type ChatMessage, type ChatModelOption, type ChatState, type Effort, type ChatToWebview } from '../../shared/chat';
+import { AGENT_NAMES, IMAGE_MIMES, MAX_IMAGE_BYTES, CHAT_MODES, chatImages, chatModeOf, effortLevels, isUnsupportedModelError, modelMissing, orderForPermissions, parseMentions, type ChatAgentId, type ChatMode, type ChatAgentInfo, type ChatMessage, type ChatModelOption, type ChatState, type Effort, type ChatToWebview } from '../../shared/chat';
 import { translate, type Locale, type MessageKey } from '../../shared/i18n';
 import { api, send } from './api';
 import { Markdown } from './Markdown';
@@ -400,6 +400,7 @@ function Message({
         </div>
       )}
       {m.error && <pre className="error">{m.error}</pre>}
+      {m.error && isUnsupportedModelError(m.error) && <p className="error-hint">{t('chat.modelUnsupported')}</p>}
       {!!m.changes?.length && (
         <div className="changes">
           <span className="label">{t('chat.changed')}</span>
@@ -1117,12 +1118,13 @@ export function ChatApp() {
                           className="pick-model"
                           aria-haspopup="listbox"
                           aria-expanded={menuFor === id}
-                          title={translate(locale, 'chat.modelHint', { agent: AGENT_NAMES[id] })}
+                          title={modelMissing(info) ? t('chat.modelMissing') : translate(locale, 'chat.modelHint', { agent: AGENT_NAMES[id] })}
                           onClick={() => {
                             // 에이전트 정보가 오기 전에는 목록을 열지 않는다(나중에 불쑥 열리지 않게).
                             if (info?.installed) setMenuFor((open) => (open === id ? undefined : id));
                           }}
                         >
+                          {modelMissing(info) && <span className="model-missing" aria-label={t('chat.modelMissing')}>⚠</span>}
                           {modelLabel(info, t)}
                           <span className="caret">▾</span>
                         </button>
