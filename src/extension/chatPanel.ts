@@ -209,23 +209,48 @@ export class ChatPanel implements vscode.Disposable {
       void vscode.window.showInformationMessage(ko ? '되돌릴 변경이 없어요.' : 'Nothing to rewind.');
       return;
     }
-    const shown = files.slice(0, 15).join('\n') + (files.length > 15 ? `\n… +${files.length - 15}` : '');
-    const ok = ko ? '되돌리기' : 'Rewind';
-    const choice = await vscode.window.showWarningMessage(
-      ko
-        ? `${AGENT_NAMES[m.from as ChatAgentId]}의 이 답 이전 상태로 파일 ${files.length}개를 되돌려요. 그 뒤에 바뀐 내용(다른 에이전트·직접 고친 것 포함)도 함께 사라져요.`
-        : `Restore ${files.length} file(s) to before this reply by ${AGENT_NAMES[m.from as ChatAgentId]}. Later changes (by other agents or you) are lost too.`,
-      { modal: true, detail: shown },
-      ok,
+    // 이 답부터 뒤의 에이전트 답들이 고쳤다고 기록한 파일. 그 밖의 변경은 사용자가 직접 고쳤거나 셸 명령이 만든 것이다.
+    const start = room.state.messages.indexOf(m);
+    const agentFiles = new Set(
+      room.state.messages
+        .slice(start)
+        .filter((x) => x.from !== 'user')
+        .flatMap((x) => x.changes ?? [])
+        .map((f) => (path.isAbsolute(f) ? path.relative(this.d.root, f) : f).split(path.sep).join('/')),
     );
-    if (choice !== ok) return;
+    const byAgents = files.filter((f) => agentFiles.has(f));
+    const others = files.filter((f) => !agentFiles.has(f));
+    const list = (fs: string[]) => fs.slice(0, 12).join('\n') + (fs.length > 12 ? `\n… +${fs.length - 12}` : '');
+    const ok = ko ? '되돌리기' : 'Rewind';
+    const onlyAgents = ko ? `AI가 고친 파일만 (${byAgents.length})` : `Only files the AI changed (${byAgents.length})`;
+    const everything = ko ? `전부 되돌리기 (${files.length})` : `Rewind everything (${files.length})`;
+    const who = AGENT_NAMES[m.from as ChatAgentId];
+    const choice = others.length
+      ? await vscode.window.showWarningMessage(
+          ko
+            ? `${who}의 이 답 이전 상태로 되돌려요. 바뀐 파일 ${files.length}개 중 ${others.length}개는 AI 기록에 없어요(직접 고쳤거나 명령이 만든 파일). 어디까지 되돌릴까요?`
+            : `Rewind to before this reply by ${who}. ${others.length} of ${files.length} changed file(s) are not in the AI's records (edited by you or created by commands). What should be rewound?`,
+          {
+            modal: true,
+            detail: `${ko ? 'AI가 고친 파일' : 'Changed by the AI'}:\n${list(byAgents) || '-'}\n\n${ko ? 'AI 기록에 없는 변경' : 'Not in the AI records'}:\n${list(others)}`,
+          },
+          ...(byAgents.length ? [onlyAgents] : []),
+          everything,
+        )
+      : await vscode.window.showWarningMessage(
+          ko ? `${who}의 이 답 이전 상태로 파일 ${files.length}개를 되돌려요.` : `Restore ${files.length} file(s) to before this reply by ${who}.`,
+          { modal: true, detail: list(files) },
+          ok,
+        );
+    if (choice !== ok && choice !== onlyAgents && choice !== everything) return;
+    const only = choice === onlyAgents ? byAgents : undefined;
     if (busy()) {
       void vscode.window.showWarningMessage(ko ? '진행 중인 답이 끝난 뒤에 되돌릴 수 있어요.' : 'Wait for running replies to finish before rewinding.');
       return;
     }
     const tree = m.checkpoint.tree;
     // 되돌리기는 worktree 반영과 같은 저장소 잠금 안에서 한다(둘 다 작업 트리를 쓴다).
-    const done = await this.workspace.lockRestore(() => withRootLock(this.d.root, () => restore(this.d.root, tree, current)));
+    const done = await this.workspace.lockRestore(() => withRootLock(this.d.root, () => restore(this.d.root, tree, current, only)));
     if (!done) {
       void vscode.window.showWarningMessage(ko ? '작업 트리가 바뀌었어요. 되돌릴 파일을 다시 확인해 주세요.' : 'The working tree changed. Review the files again before rewinding.');
       return;
