@@ -59,6 +59,7 @@ export const claudeAdapter: Adapter = {
     for (const dir of opts.addDirs) args.push('--add-dir', dir);
     if (opts.options?.model) args.push('--model', opts.options.model);
     if (isEffort(opts.options?.effort)) args.push('--effort', opts.options.effort);
+    if (opts.options?.settings) args.push('--settings', opts.options.settings);
     return { args, presetSessionId };
   },
 

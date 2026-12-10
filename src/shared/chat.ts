@@ -50,6 +50,8 @@ export interface ChatMessage {
     kind?: string;
     /** 작업 폴더 밖을 건드리는 요청 */
     outside?: boolean;
+    /** Smart 모드 보호가 붙잡은 위험한 명령 */
+    risky?: boolean;
     /** 이 뒤에 기다리는 요청 수 */
     more?: number;
   };

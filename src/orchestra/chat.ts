@@ -161,7 +161,7 @@ export function smartAllows(req: PermissionRequest): boolean {
 export function autoApprove(mode: ApprovalMode, req: PermissionRequest): string | undefined {
   if (mode === 'ask') return undefined;
   // 작업 폴더 밖이거나 대상을 모르는 파일 요청은 어느 자동 모드에서도 묻는다(No break 제외).
-  if (mode !== 'all' && req.outside) return undefined;
+  if (mode !== 'all' && (req.outside || req.risky)) return undefined;
   if (mode === 'edits' && !(req.kind && FILE_KINDS.has(req.kind))) return undefined;
   // Smart: 파일 읽기·수정에 더해, 웹 검색·페이지 읽기와 읽기만 하는 셸 명령(ls, grep, git status 등)도 묻지 않는다.
   if (mode === 'auto' && !smartAllows(req)) return undefined;
@@ -275,8 +275,8 @@ export class ChatRoom {
       delete reply.permission;
       return;
     }
-    const { title, options, kind, outside } = head.req;
-    reply.permission = { id: head.id, title, options, ...(kind ? { kind } : {}), ...(outside ? { outside } : {}), ...(queue.length > 1 ? { more: queue.length - 1 } : {}) };
+    const { title, options, kind, outside, risky } = head.req;
+    reply.permission = { id: head.id, title, options, ...(kind ? { kind } : {}), ...(outside ? { outside } : {}), ...(risky ? { risky } : {}), ...(queue.length > 1 ? { more: queue.length - 1 } : {}) };
   }
 
   /** 승인 모드가 바뀌면 기다리던 요청을 새 모드로 다시 판단한다 */

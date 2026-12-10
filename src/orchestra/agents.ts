@@ -7,7 +7,7 @@ import * as path from 'node:path';
 import type { Adapter } from '../adapters/types';
 import type { AgentUsage } from '../core/runs';
 import type { ToolId } from '../core/types';
-import { ASK_ENV, ASK_WAIT_MS, REQUEST_SUFFIX, answerFile, askOptions, type AskTool } from '../runner/permissionAsk';
+import { ASK_ENV, ASK_WAIT_MS, GUARD_ENV, GUARD_OPTIONS, REQUEST_SUFFIX, answerFile, askOptions, guardSettings, type AskTool } from '../runner/permissionAsk';
 import { spawnAgent } from '../runner/process';
 import { envWithBinary } from '../runner/tools';
 import { pathExists } from '../storage/fsutil';
@@ -64,6 +64,8 @@ export interface PermissionRequest {
    * 승인 모드가 파일 작업을 자동으로 허용해도 이런 요청은 사람에게 묻는다
    */
   outside?: boolean;
+  /** Smart 모드 보호가 붙잡은 위험한 명령. 이미 auto 판단을 지났으므로 No break가 아니면 자동 허용하지 않는다 */
+  risky?: boolean;
   /** 셸 명령 요청의 명령 원문(화면 제목은 잘릴 수 있다). Smart 모드가 이것으로 읽기 전용 명령을 가린다 */
   command?: string;
 }
@@ -185,6 +187,8 @@ export interface CliAgentOptions {
   sessionId?: string;
   /** Codex의 권한 요청도 채팅에서 묻는다(보드의 Codex PermissionRequest Hook이 설치돼 있을 때) */
   askCodex?: boolean;
+  /** Smart(auto) 모드 Claude의 위험한 명령을 채팅에 다시 묻는 보호 Hook 명령(보드의 Hook 명령). 없으면 보호하지 않는다 */
+  guardHook?: string;
 }
 
 /** 어댑터의 headless 실행을 한 번의 요청·응답으로 감싼다. 두 번째 요청부터는 같은 세션을 이어 간다. */
@@ -211,7 +215,7 @@ export class CliAgent implements Agent {
     const answer = async (file: string) => {
       const id = file.slice(0, -REQUEST_SUFFIX.length);
       if (!/^[a-zA-Z0-9-]{1,100}$/.test(id)) return;
-      const req = JSON.parse(await fs.readFile(path.join(dir, file), 'utf8')) as { id: string; title: string; input?: { tool_name?: unknown; tool_input?: Record<string, unknown> } };
+      const req = JSON.parse(await fs.readFile(path.join(dir, file), 'utf8')) as { id: string; title: string; guard?: boolean; input?: { tool_name?: unknown; tool_input?: Record<string, unknown> } };
       if (req.id !== id || typeof req.title !== 'string') return;
       const kind = toolKind(req.input?.tool_name);
       // 파일 요청은 대상 경로가 작업 폴더 안일 때만 자동 허용될 수 있다(Claude는 주로 폴더 밖·보호 파일일 때 묻는다).
@@ -224,7 +228,7 @@ export class CliAgent implements Agent {
       withdrawn.set(file, gone);
       try {
         const optionId = await onPermission(
-          { title: req.title, options: askOptions(tool), ...(kind ? { kind } : {}), ...(outside ? { outside } : {}), ...(typeof ti.command === 'string' ? { command: ti.command } : {}) },
+          { title: req.title, options: req.guard ? GUARD_OPTIONS : askOptions(tool), ...(req.guard ? { risky: true } : {}), ...(kind ? { kind } : {}), ...(outside ? { outside } : {}), ...(typeof ti.command === 'string' ? { command: ti.command } : {}) },
           AbortSignal.any([gone.signal, AbortSignal.timeout(ASK_WAIT_MS)]),
         );
         // 거둔 요청이나 그사이 사라진 요청에는 답 파일을 쓰지 않는다(아무도 읽지 않아 남는다).
@@ -274,6 +278,8 @@ export class CliAgent implements Agent {
     // Claude는 항상, Codex는 이 작업 폴더에 보드의 PermissionRequest Hook이 설치돼 있을 때만(askCodex) 묻는다.
     const askTool = adapter.id === 'claude' || (adapter.id === 'codex' && this.o.askCodex) ? adapter.id : undefined;
     const canAsk = !!opts.onPermission && !this.o.readOnly && !!askTool;
+    // auto 권한 모드는 사용자가 시킨 일이면 위험해도 실행한다. 위험한 명령은 PreToolUse Hook으로 채팅에 다시 묻는다.
+    const guard = canAsk && adapter.id === 'claude' && this.o.options?.permissionMode === 'auto' && !!this.o.guardHook;
     const launch = adapter.buildLaunch({
       prompt,
       cwd: this.o.cwd,
@@ -283,7 +289,12 @@ export class CliAgent implements Agent {
       addDirs: [],
       images,
       // codex exec는 기본으로 승인을 묻지 않는다. 물을 수 있을 때만 승인 정책을 on-request로 켜 Hook이 받게 한다.
-      options: canAsk && adapter.id === 'codex' ? { ...this.o.options, approval: 'on-request' } : this.o.options,
+      options:
+        canAsk && adapter.id === 'codex'
+          ? { ...this.o.options, approval: 'on-request' }
+          : guard
+            ? { ...this.o.options, settings: guardSettings(this.o.guardHook!) }
+            : this.o.options,
     });
     if (launch.presetSessionId) this.sessionId = launch.presetSessionId;
     if (this.sessionId) opts.onSession?.(this.sessionId);
@@ -303,7 +314,7 @@ export class CliAgent implements Agent {
       command: this.o.binary,
       args: launch.args,
       cwd: this.o.cwd,
-      env: envWithBinary(this.o.binary, ask ? { [ASK_ENV]: ask.dir } : {}),
+      env: envWithBinary(this.o.binary, ask ? { [ASK_ENV]: ask.dir, ...(guard ? { [GUARD_ENV]: '1' } : {}) } : {}),
       logFile: path.join(this.o.logDir, `${this.o.adapter.id}-${Date.now()}-${++this.calls}.jsonl`),
       onLine: (line) => {
         opts.onLine?.(line);

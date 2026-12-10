@@ -93,6 +93,7 @@ function PermissionCard({
         </svg>
         <span>{t('chat.permissionAsk')}</span>
         {permission.outside && <span className="permission-flag">{t('chat.permOutside')}</span>}
+        {permission.risky && <span className="permission-flag" title={t('chat.permRiskyHint')}>{t('chat.permRisky')}</span>}
         {!!permission.more && <span className="permission-more">{t('chat.permMore').replace('{n}', String(permission.more))}</span>}
       </div>
       <div className="permission-body">

@@ -15,6 +15,7 @@ import { inboxTarget, inboxText, parseInbox, type InboxDirective } from '../orch
 import { CodexChatAgent } from '../orchestra/codexChat';
 import { loadConfig } from '../orchestra/config';
 import { listModels } from '../orchestra/models';
+import { boardHookCommand } from '../runner/hookInstall';
 import { AGENT_NAMES, APPROVAL_MODES, CHAT_IMAGE_DIR, CHAT_MODES, effortLevels, isEffort, DEFAULT_APPROVAL_MODE, IMAGE_MIMES, MAX_IMAGE_BYTES, editorReference, imageExtension, type ChatAgentId, type ChatAgentInfo, type ChatModelOption, type ChatToExtension, type ChatToWebview } from '../shared/chat';
 import { translate, type Locale } from '../shared/i18n';
 import { changesSince, restore, snapshot } from '../runner/checkpoint';
@@ -613,6 +614,8 @@ export class ChatPanel implements vscode.Disposable {
     const autoClaude = id === 'claude' && !readOnly && (this.room?.state.approvalMode ?? DEFAULT_APPROVAL_MODE) === 'auto';
     const write = autoClaude ? { ...WRITE_OPTIONS[id], permissionMode: 'auto' } : WRITE_OPTIONS[id];
     const options: Record<string, string> = { ...(readOnly ? (id === 'cursor' ? { mode: 'ask' } : {}) : write), ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+    // Smart 모드 Claude의 위험한 명령을 다시 묻는 보호 Hook: 이 저장소에 설치된 보드의 Hook 명령을 그대로 쓴다.
+    const guardHook = autoClaude ? await boardHookCommand(path.join(this.d.root, '.claude', 'settings.local.json')) : undefined;
     const cli = () =>
       new CliAgent({
         id: 'coder',
@@ -624,6 +627,7 @@ export class ChatPanel implements vscode.Disposable {
         options,
         logDir: path.join(this.dir, 'logs'),
         sessionId,
+        guardHook,
       });
     if (id !== 'cursor' || !(this.d.cursorAcp?.() ?? true)) return cli();
     const host = this.acpFor(binary, cwd);

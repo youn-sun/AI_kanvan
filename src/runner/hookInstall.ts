@@ -159,6 +159,20 @@ async function writeIfChanged(file: string, before: Json, next: Json): Promise<v
   await writeFileAtomic(file, toJson(next));
 }
 
+/** 이 Hook 파일(Claude 형식)에 설치된 보드의 Hook 명령. 없거나 읽지 못하면 undefined */
+export async function boardHookCommand(file: string): Promise<string | undefined> {
+  try {
+    const entries = ((await readJson(file)).hooks as Json | undefined)?.PermissionRequest;
+    for (const e of Array.isArray(entries) ? entries : []) {
+      const h = ((e as Json)?.hooks as unknown[] | undefined)?.find(isOurs) as Json | undefined;
+      if (h) return h.command as string;
+    }
+  } catch {
+    // 아래로
+  }
+  return undefined;
+}
+
 /** 이 Hook 파일(Claude·Codex 형식)에 보드의 PermissionRequest Hook이 있는지. 읽지 못하면 false */
 export async function hasBoardPermissionHook(file: string): Promise<boolean> {
   try {
