@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { RunService } from '../../src/runner/runService';
 import { RunStore } from '../../src/runner/runStore';
 import { stub } from '../stubs/vscode';
-import { FAKE, state, repo, board, waitFor, runsOf, newCard } from './runServiceHarness';
+import { FAKE, state, repo, board, waitFor, runsOf, newCard, makeStore } from './runServiceHarness';
 
 describe('auto card creation and linking (E-9 ~ E-12)', () => {
   let auto: RunService;
@@ -32,7 +32,7 @@ describe('auto card creation and linking (E-9 ~ E-12)', () => {
   const classify = (v: unknown) => fs.writeFile(path.join(state, 'classify.json'), JSON.stringify(v));
 
   beforeEach(async () => {
-    store = new RunStore(repo.localDir);
+    store = makeStore(repo.localDir);
     auto = new RunService(board, store, '', () => ({ claude: FAKE }), { autoCreate: () => true, matcherTool: () => 'claude' });
     await auto.init();
   });

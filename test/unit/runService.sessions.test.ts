@@ -8,14 +8,14 @@ import { claudeAdapter } from '../../src/adapters/claude';
 import { RunService } from '../../src/runner/runService';
 import { RunStore } from '../../src/runner/runStore';
 import { stub } from '../stubs/vscode';
-import { FAKE, repo, board, service, waitFor, runsOf, newCard } from './runServiceHarness';
+import { FAKE, repo, board, service, waitFor, runsOf, newCard, makeStore, setDiskRuns } from './runServiceHarness';
 
 describe('recovery and sessions', () => {
   it('marks a run whose process vanished as unknown (V-1, V-2)', async () => {
     const card = await newCard({ implementer: 'claude' });
     const child = spawn(process.execPath, ['-e', '']);
     await new Promise((r) => child.once('exit', r));
-    const store = new RunStore(repo.localDir);
+    const store = makeStore(repo.localDir);
     const now = new Date().toISOString();
     await store.saveRuns({
       runs: [
@@ -38,7 +38,7 @@ describe('recovery and sessions', () => {
     const card = await newCard({ implementer: 'claude' });
     await service.startRun(card.id, 'implementer', { resume: false });
     await waitFor(async () => (await runsOf(card.id)).find((r) => r.status === 'ended' && r.diff !== undefined));
-    const store = new RunStore(repo.localDir);
+    const store = makeStore(repo.localDir);
     await fs.mkdir(store.inboxDir, { recursive: true });
     await fs.writeFile(
       path.join(store.inboxDir, '000000000000009-z.json'),
@@ -277,18 +277,18 @@ describe('opening a session from the card', () => {
     expect(stub.messages.at(-1)?.text).toContain('running this session');
     starting.delete(`${card.id}#implementer`);
     // 다른 창이 같은 세션으로 새 실행을 막 띄웠으면(이 창 메모리에는 없고 runs.json에만 있음) 열지 않는다.
-    const store = new RunStore(repo.localDir);
+    const store = makeStore(repo.localDir);
     const onDisk = await store.peekRuns();
     const foreignRun = { ...onDisk[0]!, runId: 'other-window', toolSessionId: 'EXT', external: false, status: 'waiting' as const, startedAt: new Date().toISOString(), process: undefined };
-    await fs.writeFile(path.join(repo.localDir, 'runs.json'), JSON.stringify({ runs: [...onDisk, foreignRun] }));
+    await setDiskRuns([...onDisk, foreignRun]);
     await service.handle({ type: 'openRoleTerminal', dir: card.id, role: 'implementer' });
     expect(stub.terminals).toHaveLength(2);
     // 그 창의 프로세스가 살아 있으면 막고, 죽었으면 연다.
     const alive = { ...foreignRun, status: 'running' as const, process: { pid: process.pid, startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() } };
-    await fs.writeFile(path.join(repo.localDir, 'runs.json'), JSON.stringify({ runs: [...onDisk, alive] }));
+    await setDiskRuns([...onDisk, alive]);
     await service.handle({ type: 'openRoleTerminal', dir: card.id, role: 'implementer' });
     expect(stub.terminals).toHaveLength(2);
-    await fs.writeFile(path.join(repo.localDir, 'runs.json'), JSON.stringify({ runs: onDisk }));
+    await setDiskRuns(onDisk);
     // 마지막 디스크 조회를 기다리는 사이 이 창에서 같은 세션의 새 실행이 프로세스를 띄웠으면 열지 않는다.
     const inner = service as unknown as { store: RunStore; state: { runs: unknown[] }; procs: Map<string, unknown> };
     let peeks = 0;

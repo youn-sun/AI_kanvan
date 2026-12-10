@@ -12,6 +12,7 @@ import { moveCard } from '../../src/core/status';
 import type { Card, Role } from '../../src/core/types';
 import { RunService, type BoardAccess } from '../../src/runner/runService';
 import { RunStore } from '../../src/runner/runStore';
+import { SqliteRunStore } from '../../src/runner/sqliteRunStore';
 import { translate } from '../../src/shared/i18n';
 import type { ToWebview } from '../../src/shared/protocol';
 import { BoardRepository } from '../../src/storage/repository';
@@ -79,8 +80,36 @@ export async function waitFor<T>(fn: () => T | Promise<T>, timeout = 8000): Prom
   }
 }
 
+/**
+ * 테스트가 쓰는 실행 기록 저장소. AB_STORE=sqlite면 7단계 SQLite 저장소로 같은 테스트를 돌린다
+ * (기본은 기존 JSON 저장소. JSON 파일을 직접 다루는 몇몇 테스트는 JSON에서만 의미가 있다).
+ */
+export function makeStore(localDir: string): RunStore {
+  return process.env.AB_STORE === 'sqlite' ? new SqliteRunStore(localDir) : new RunStore(localDir);
+}
+
+/** 다른 창이 디스크에 남긴 실행 기록을 흉내 낸다(이 창의 메모리는 그대로). 저장소 종류에 맞게 쓴다 */
+export async function setDiskRuns(runs: RunRecord[]): Promise<void> {
+  if (process.env.AB_STORE !== 'sqlite') {
+    await fs.writeFile(path.join(repo.localDir, 'runs.json'), JSON.stringify({ runs }));
+    return;
+  }
+  const other = new SqliteRunStore(repo.localDir);
+  try {
+    const current = await other.loadRuns();
+    await other.saveRuns({ ...current, runs });
+  } finally {
+    other.close();
+  }
+}
+
 export async function runsOf(cardId: string): Promise<RunRecord[]> {
-  return (await new RunStore(repo.localDir).loadRuns()).runs.filter((r) => r.cardId === cardId);
+  const store = makeStore(repo.localDir);
+  try {
+    return (await store.loadRuns()).runs.filter((r) => r.cardId === cardId);
+  } finally {
+    if (store instanceof SqliteRunStore) store.close();
+  }
 }
 
 export async function newCard(agents: Partial<Record<Role, 'claude'>>, plan = '- [ ] one\n'): Promise<Card> {
@@ -127,7 +156,7 @@ beforeEach(async () => {
   repo = new BoardRepository(root, 'en');
   await repo.init();
   board = new FakeBoard(repo);
-  service = new RunService(board, new RunStore(repo.localDir), path.resolve('dist/hook.js'), () => ({ claude: FAKE, cursor: NO_CLI }));
+  service = new RunService(board, makeStore(repo.localDir), path.resolve('dist/hook.js'), () => ({ claude: FAKE, cursor: NO_CLI }));
   await service.init();
   stub.answers = [];
   stub.messages = [];
