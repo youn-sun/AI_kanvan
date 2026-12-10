@@ -22,7 +22,7 @@ describe('live review helpers', () => {
     expect(isLgtm('문제 없어요')).toBe(true);
     expect(isLgtm('a.ts:3 null 체크가 빠졌어요')).toBe(false);
     const p = reviewPrompt('claude', '로그인 구현', ['a.ts'], '+const x = 1;');
-    expect(p).toContain('Claude Code is still writing');
+    expect(p).toContain('Claude is still writing');
     expect(p).toContain('+const x = 1;');
     expect(p).toContain('LGTM');
     expect(p).not.toContain('already reported');

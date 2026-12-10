@@ -1,5 +1,6 @@
 // Codex CLI 어댑터. `codex exec --json` JSONL과 Hook stdin JSON을 다룬다.
 
+import { isEffort } from '../shared/chat';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -64,6 +65,8 @@ export const codexAdapter: Adapter = {
     const sandbox = opts.readOnly ? 'read-only' : (opts.options?.sandbox ?? 'workspace-write');
     // 채팅에서 권한을 물을 수 있을 때만 승인 정책을 켠다(PermissionRequest Hook이 받는다). 값은 정해진 것만 받는다.
     const approval = ['on-request', 'untrusted', 'on-failure'].includes(opts.options?.approval ?? '') ? ['-c', `approval_policy="${opts.options!.approval}"`] : [];
+    // 생각 깊이도 정해진 값만 설정으로 넘긴다.
+    if (isEffort(opts.options?.effort)) approval.push('-c', `model_reasoning_effort="${opts.options.effort}"`);
     if (opts.resumeSessionId) {
       // resume 하위 명령은 -s/-C를 받지 않아 설정 값으로 넘긴다.
       const args = ['exec', 'resume', opts.resumeSessionId, '--json', '-c', `sandbox_mode="${sandbox}"`, ...approval];

@@ -1,5 +1,6 @@
 // Claude Code 어댑터. `claude -p --output-format stream-json`과 Hook stdin JSON을 다룬다.
 
+import { isEffort } from '../shared/chat';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -57,6 +58,7 @@ export const claudeAdapter: Adapter = {
     }
     for (const dir of opts.addDirs) args.push('--add-dir', dir);
     if (opts.options?.model) args.push('--model', opts.options.model);
+    if (isEffort(opts.options?.effort)) args.push('--effort', opts.options.effort);
     return { args, presetSessionId };
   },
 

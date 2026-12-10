@@ -11,7 +11,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { envWithBinary } from '../runner/tools';
-import { AbortedError, AgentError, type Agent, type AgentId, type AgentReply, type SendOptions } from './agents';
+import { AbortedError, AgentError, filesOutside, type Agent, type AgentId, type AgentReply, type SendOptions } from './agents';
 
 export const ACP_PROTOCOL_VERSION = 1;
 /** 초기화 응답을 기다리는 시간. 이 안에 답이 없으면 ACP를 지원하지 않는 것으로 본다 */
@@ -186,6 +186,11 @@ export interface AcpSessionInfo {
  * 채팅에서 고른 모델 이름을 ACP 모델 ID로 바꾼다. 정확히 같은 ID → 설정을 뗀 이름이 같은 ID → 표시 이름이 같은 것 순.
  * 목록에 없으면 받은 그대로 보낸다(서버가 거절하면 기본 모델로 진행한다).
  */
+/** "grok-4.7[context=256k,reasoning_effort=high]"의 effort·reasoning_effort 값을 바꾼다. 그 값이 없는 모델은 그대로 둔다 */
+export function withEffort(modelId: string, effort: string): string {
+  return modelId.replace(/([[,])(effort|reasoning_effort)=[^,\]]*/g, `$1$2=${effort}`);
+}
+
 export function resolveModelId(want: string, models: { id: string; name: string }[]): string {
   const base = (id: string) => id.replace(/\[.*\]$/, '').toLowerCase();
   const w = want.toLowerCase();
@@ -493,6 +498,8 @@ export interface AcpAgentOptions {
   cwd: string;
   readOnly: boolean;
   model?: string;
+  /** 생각 깊이(모델 이름의 effort 값으로 넣는다) */
+  effort?: string;
   /** 이어 갈 기존 세션 */
   sessionId?: string;
   /** ACP를 쓸 수 없을 때 대신 보낼 에이전트(기존 headless 방식) */
@@ -538,15 +545,18 @@ export class AcpAgent implements Agent {
     // 모델은 프로세스 전체에 적용된다(한 세션에서 바꾸면 같은 프로세스의 다른 세션도 바뀐다).
     // 그래서 원하는 모델이 다른 요청끼리는 동시에 돌지 않게 하고, 요청 직전에 프로세스의 지금 모델과 비교해 바꾼다.
     // 모델을 비우면(CLI 기본값) 이 프로세스가 처음 알려 준 모델로 되돌린다.
-    const target = this.o.model ? resolveModelId(this.o.model, info.models ?? []) : host.defaultModel;
+    const resolved = this.o.model ? resolveModelId(this.o.model, info.models ?? []) : host.defaultModel;
     // 목록에 없는 이름이면 서버에 보내 봐야 거절된다. 쓸 수 있는 이름을 알려 주며 프롬프트 전에 끝낸다.
-    if (this.o.model && info.models?.length && !info.models.some((m) => m.id === target)) {
+    if (this.o.model && info.models?.length && !info.models.some((m) => m.id === resolved)) {
       const names = info.models.map((m) => m.name).join(', ');
       throw Object.assign(new AgentError(`Cursor (ACP) has no model matching "${this.o.model}". Pick one of: ${names}`, false), { noReset: true });
     }
+    // 생각 깊이는 모델 이름의 effort·reasoning_effort 값으로 넣는다(Cursor ACP 모델 이름 형식).
+    const target = resolved && this.o.effort ? withEffort(resolved, this.o.effort) : resolved;
     // 기본 모델을 아직 모르더라도(모델 목록이 없는 서버) 대기열은 거친다: 다른 모델의 요청과 겹치지 않게.
     const release = await host.acquireModel(target ?? DEFAULT_MODEL_KEY, opts.signal, deadline);
     try {
+      // Cursor는 모델 변경이 프로세스 전체에 남는다(새 세션도 마지막으로 바꾼 모델로 시작한다. 2026-12-10 실제 CLI로 확인).
       if (target && target !== host.currentModel) {
         // 모델 변경의 결과(성공·거부)를 확인하기 전에는 자리를 내놓지 않는다. Stop을 눌러도 결과를 기다린다
         // (먼저 내놓으면 다음 요청이 시작된 뒤 늦게 적용된 변경이 그 요청의 모델을 바꾼다).
@@ -679,9 +689,15 @@ export class AcpAgent implements Agent {
       });
       const title = str(call.title) ?? titles.get(str(call.toolCallId) ?? '') ?? 'Tool call';
       const kind = str(call.kind) ?? kinds.get(str(call.toolCallId) ?? '');
+      // 파일 요청(read·edit·delete·move)은 대상이 작업 폴더 안일 때만 자동 허용될 수 있다.
+      const locs = (Array.isArray(call.locations) ? call.locations : []).map(obj).flatMap((l) => (str(l.path) ? [str(l.path)!] : []));
+      const outside = kind && ['read', 'edit', 'delete', 'move'].includes(kind) ? filesOutside(this.o.cwd, locs, realCwd) : false;
+      // 명령 원문(에이전트가 rawInput으로 주면). 없으면 Smart 모드가 제목으로만 판단한다.
+      const raw = obj(call.rawInput);
+      const rawCommand = str(raw.command) ?? (Array.isArray(raw.command) ? (raw.command as unknown[]).join(' ') : undefined);
       const answer = await new Promise<string | undefined>((resolve) => {
         cancelPermission = () => resolve(undefined);
-        void opts.onPermission!({ title, options, ...(kind ? { kind } : {}) }).then(resolve, () => resolve(undefined));
+        void opts.onPermission!({ title, options, ...(kind ? { kind } : {}), ...(outside ? { outside } : {}), ...(rawCommand ? { command: rawCommand } : {}) }).then(resolve, () => resolve(undefined));
       });
       cancelPermission = undefined;
       // 사람이 고르는 사이 취소가 시작됐으면 고른 답을 버린다.

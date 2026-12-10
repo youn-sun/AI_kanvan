@@ -6,9 +6,10 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { TOOL_IDS } from '../core/types';
-import { AGENT_NAMES, chatImages, handoffMentions, namedAgents, parseMentions, DEFAULT_APPROVAL_MODE, chatModeSettings, type ApprovalMode, type ChatMode, type ChatAgentId, type ChatMessage, type ChatState } from '../shared/chat';
+import { AGENT_NAMES, chatImages, handoffMentions, namedAgents, parseMentions, DEFAULT_APPROVAL_MODE, chatModeSettings, type ApprovalMode, type ChatMode, type Effort, type ChatAgentId, type ChatMessage, type ChatState } from '../shared/chat';
 import { lineActivity } from './activity';
 import { AbortedError, type Agent, type PermissionRequest } from './agents';
+import { commandFromTitle, isReadOnlyCommand } from './safeCommand';
 import { LiveSession, feedbackText, isLgtm, pickReviewer, reviewPrompt, type LiveReviewHooks } from './liveReview';
 
 export {
@@ -139,6 +140,17 @@ The user addresses an agent with @claude, @codex or @cursor. Reply concisely in 
 /** "파일 수정은 자동"에서 묻지 않는 요청 종류: 작업 폴더의 파일 읽기·찾기·수정 */
 const FILE_KINDS = new Set(['read', 'search', 'edit', 'delete', 'move']);
 
+/** Smart 모드에서 묻지 않을 요청. 네트워크 권한 부여(Codex의 "Network access")는 묻는다 */
+export function smartAllows(req: PermissionRequest): boolean {
+  if (req.kind && FILE_KINDS.has(req.kind)) return true;
+  if (req.kind === 'think') return true;
+  if (req.kind === 'fetch') return /^(web search|web fetch|fetch|search)\b/i.test(req.title.trim());
+  // 셸 명령은 원문(없으면 잘리지 않은 한 줄 제목)이 확실히 읽기만 하는 형태일 때만 자동 허용한다(safeCommand의 허용 목록).
+  if (req.kind === 'execute') return isReadOnlyCommand(req.command ?? commandFromTitle(req.title));
+  // 종류를 모르는 요청은 묻는다.
+  return false;
+}
+
 /**
  * 승인 모드에 따라 묻지 않고 고를 선택지(이번만 허용). 물어야 하면 undefined.
  * - ask: 모두 묻는다
@@ -147,7 +159,11 @@ const FILE_KINDS = new Set(['read', 'search', 'edit', 'delete', 'move']);
  */
 export function autoApprove(mode: ApprovalMode, req: PermissionRequest): string | undefined {
   if (mode === 'ask') return undefined;
-  if ((mode === 'edits' || mode === 'auto') && !(req.kind && FILE_KINDS.has(req.kind))) return undefined;
+  // 작업 폴더 밖이거나 대상을 모르는 파일 요청은 어느 자동 모드에서도 묻는다(No break 제외).
+  if (mode !== 'all' && req.outside) return undefined;
+  if (mode === 'edits' && !(req.kind && FILE_KINDS.has(req.kind))) return undefined;
+  // Smart: 파일 읽기·수정에 더해, 웹 검색·페이지 읽기와 읽기만 하는 셸 명령(ls, grep, git status 등)도 묻지 않는다.
+  if (mode === 'auto' && !smartAllows(req)) return undefined;
   return (req.options.find((o) => o.kind === 'allow_once') ?? req.options.find((o) => o.kind === 'allow_always'))?.id;
 }
 
@@ -242,13 +258,35 @@ export class ChatRoom {
   private saving: Promise<void> = Promise.resolve();
   private notifyTimer?: NodeJS.Timeout;
   /** 답 ID → 사람의 답을 기다리는 권한 요청 */
-  private readonly permissionWaits = new Map<string, { id: string; resolve: (optionId: string | undefined) => void }>();
+  /** 답마다 사람의 답을 기다리는 권한 요청 대기열. 맨 앞 요청을 화면에 띄운다(에이전트가 동시에 여러 개 물어도 하나도 버리지 않는다) */
+  private readonly permissionWaits = new Map<string, { id: string; req: PermissionRequest; resolve: (optionId: string | undefined) => void }[]>();
 
   /** 채팅에서 고른 선택지로 권한 요청에 답한다. 이미 끝났거나 다른 요청이면 무시한다 */
   answerPermission(replyId: string, permissionId: string, optionId?: string): void {
-    const wait = this.permissionWaits.get(replyId);
-    if (!wait || wait.id !== permissionId) return;
-    wait.resolve(optionId);
+    this.permissionWaits.get(replyId)?.find((w) => w.id === permissionId)?.resolve(optionId);
+  }
+
+  /** 대기열 맨 앞 요청을 답에 띄운다. 뒤에 남은 수도 알린다 */
+  private showPermission(reply: ChatMessage): void {
+    const queue = this.permissionWaits.get(reply.id) ?? [];
+    const head = queue[0];
+    if (!head) {
+      delete reply.permission;
+      return;
+    }
+    const { title, options, kind, outside } = head.req;
+    reply.permission = { id: head.id, title, options, ...(kind ? { kind } : {}), ...(outside ? { outside } : {}), ...(queue.length > 1 ? { more: queue.length - 1 } : {}) };
+  }
+
+  /** 승인 모드가 바뀌면 기다리던 요청을 새 모드로 다시 판단한다 */
+  private recheckPermissions(): void {
+    const mode = this.state.approvalMode ?? DEFAULT_APPROVAL_MODE;
+    for (const queue of [...this.permissionWaits.values()]) {
+      for (const w of [...queue]) {
+        const auto = this.state.allowEdits ? autoApprove(mode, w.req) : undefined;
+        if (auto) w.resolve(auto);
+      }
+    }
   }
 
   /** 답(reply)의 권한 요청을 채팅에 띄우고 사람의 선택을 기다린다. 중단되면 취소로 끝난다 */
@@ -259,20 +297,23 @@ export class ChatRoom {
     return new Promise((resolve) => {
       const id = randomUUID();
       const finish = (optionId: string | undefined) => {
-        if (this.permissionWaits.get(reply.id)?.id !== id) return;
-        this.permissionWaits.delete(reply.id);
+        const queue = this.permissionWaits.get(reply.id);
+        const at = queue?.findIndex((w) => w.id === id) ?? -1;
+        if (!queue || at < 0) return;
+        queue.splice(at, 1);
+        if (!queue.length) this.permissionWaits.delete(reply.id);
         signal.removeEventListener('abort', onAbort);
-        delete reply.permission;
+        this.showPermission(reply);
         this.changed();
         resolve(optionId);
       };
       const onAbort = () => finish(undefined);
-      // 앞서 묻던 요청이 남아 있으면(에이전트가 새로 물음) 취소로 끝내고 새 요청을 띄운다.
-      this.permissionWaits.get(reply.id)?.resolve(undefined);
-      this.permissionWaits.set(reply.id, { id, resolve: finish });
+      const queue = this.permissionWaits.get(reply.id) ?? [];
+      queue.push({ id, req, resolve: finish });
+      this.permissionWaits.set(reply.id, queue);
       if (signal.aborted) return finish(undefined);
       signal.addEventListener('abort', onAbort, { once: true });
-      reply.permission = { id, title: req.title, options: req.options, ...(req.kind ? { kind: req.kind } : {}) };
+      this.showPermission(reply);
       this.changed();
     });
   }
@@ -335,6 +376,15 @@ export class ChatRoom {
     this.changed();
   }
 
+  /** 생각 깊이를 고른다. undefined는 기본값 */
+  setEffort(id: ChatAgentId, effort: Effort | undefined): void {
+    const efforts = { ...this.state.efforts };
+    if (effort) efforts[id] = effort;
+    else delete efforts[id];
+    this.state.efforts = efforts;
+    this.changed();
+  }
+
   setAllowEdits(on: boolean): void {
     this.state.allowEdits = on;
     this.changed();
@@ -346,17 +396,13 @@ export class ChatRoom {
     const next = chatModeSettings(mode);
     this.state.allowEdits = next.allowEdits;
     if (next.approvalMode) this.state.approvalMode = next.approvalMode;
+    this.recheckPermissions();
     this.changed();
   }
 
   setApprovalMode(mode: ApprovalMode): void {
     this.state.approvalMode = mode;
-    for (const m of this.state.messages) {
-      const p = m.permission;
-      if (!p) continue;
-      const auto = autoApprove(mode, { title: p.title, options: p.options, kind: p.kind });
-      if (auto) this.answerPermission(m.id, p.id, auto);
-    }
+    this.recheckPermissions();
     this.changed();
   }
 
@@ -377,8 +423,8 @@ export class ChatRoom {
     this.stopEpoch += 1;
     for (const c of this.running.values()) c.abort();
     await Promise.all([...this.queues.values(), ...this.background]);
-    const { allowEdits, selected, models, parallel, liveReview, reviewer, approvalMode } = this.state;
-    this.state = { ...DEFAULT_STATE(), allowEdits, selected, models, parallel, liveReview, reviewer, approvalMode };
+    const { allowEdits, selected, models, efforts, parallel, liveReview, reviewer, approvalMode } = this.state;
+    this.state = { ...DEFAULT_STATE(), allowEdits, selected, models, efforts, parallel, liveReview, reviewer, approvalMode };
     this.changed();
   }
 
@@ -676,7 +722,7 @@ export class ChatRoom {
       else Object.assign(reply, { status: 'error', error: (err as Error).message });
     } finally {
       // 답이 끝났는데 남은 권한 질문은 취소로 정리한다(화면에 버튼이 남지 않게).
-      this.permissionWaits.get(reply.id)?.resolve(undefined);
+      for (const w of [...(this.permissionWaits.get(reply.id) ?? [])]) w.resolve(undefined);
       this.settleHandoff(reply);
       this.running.delete(reply.id);
       Object.assign(reply, { activity: undefined, endedAt: new Date().toISOString() });

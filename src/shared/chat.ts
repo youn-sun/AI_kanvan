@@ -43,7 +43,16 @@ export interface ChatMessage {
    */
   worktreeApply?: { base: string; tree: string; files: string[]; conflicts: string[] };
   /** 에이전트가 도구 실행 권한을 묻는 중(ACP). 채팅에서 선택지로 답한다 */
-  permission?: { id: string; title: string; options: { id: string; name: string; kind: string }[]; kind?: string };
+  permission?: {
+    id: string;
+    title: string;
+    options: { id: string; name: string; kind: string }[];
+    kind?: string;
+    /** 작업 폴더 밖을 건드리는 요청 */
+    outside?: boolean;
+    /** 이 뒤에 기다리는 요청 수 */
+    more?: number;
+  };
   /** 고친 파일 */
   changes?: string[];
   error?: string;
@@ -67,6 +76,8 @@ export interface ChatState {
   selected: ChatAgentId;
   /** 채팅에서 고른 에이전트별 모델. 빈 문자열은 CLI 기본값, 없으면 설정 파일의 값을 쓴다. */
   models?: Partial<Record<ChatAgentId, string>>;
+  /** 채팅에서 고른 에이전트별 생각 깊이(에포트). 없으면 CLI·모델 기본값 */
+  efforts?: Partial<Record<ChatAgentId, Effort>>;
   /** 여러 에이전트에게 보낸 요청을 동시에 처리한다. 끄면 앞 에이전트의 답을 다음 에이전트가 보도록 차례로 처리한다. 기본값 true */
   parallel?: boolean;
   /** 실시간 리뷰: 에이전트가 코드를 고치는 동안 다른 에이전트가 diff를 보고 피드백한다. 기본값 false */
@@ -85,9 +96,27 @@ export interface ChatState {
 export interface ChatModelOption {
   id: string;
   label: string;
+  /** 계열(예: Opus). 있으면 모델 메뉴에서 계열 한 줄로 묶는다 */
+  family?: string;
+  /** 계열 안의 버전(예: 5.5). 없으면 그 계열의 최신을 가리키는 별칭이다 */
+  version?: string;
+  /** 이 모델이 받는 생각 깊이(Codex 목록에 있으면). 없으면 에이전트 기본 목록 */
+  efforts?: Effort[];
 }
 
-export const AGENT_NAMES: Record<ChatAgentId, string> = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor' };
+/** 생각 깊이(에포트). CLI마다 받는 범위가 다르다 */
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+export const isEffort = (v: unknown): v is Effort => typeof v === 'string' && (EFFORTS as string[]).includes(v);
+
+/** 에이전트가 받는 생각 깊이. Codex는 모델 목록의 값을 쓰고, Cursor는 모든 모델에 공통인 세 단계만 연다 */
+export function effortLevels(agent: ChatAgentId, model: ChatModelOption | undefined): Effort[] {
+  if (agent === 'cursor') return ['low', 'medium', 'high'];
+  if (agent === 'codex') return model?.efforts?.length ? model.efforts : ['low', 'medium', 'high', 'xhigh'];
+  return EFFORTS;
+}
+
+export const AGENT_NAMES: Record<ChatAgentId, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor' };
 
 /** @멘션 이름 → 에이전트. 흔한 오타와 별칭도 받는다. */
 const ALIASES: Record<string, ChatAgentId[]> = {
@@ -168,6 +197,8 @@ export type ChatToExtension =
   | { type: 'openFile'; path: string }
   | { type: 'openChatDiff'; id: string; path: string }
   | { type: 'model'; agent: ChatAgentId; model: string }
+  /** 생각 깊이. 빈 문자열은 기본값 */
+  | { type: 'effort'; agent: ChatAgentId; effort: Effort | '' }
   /** 목록에 없는 모델 이름을 입력받는다 */
   | { type: 'customModel'; agent: ChatAgentId }
   /** 그 에이전트의 채팅 세션을 터미널의 CLI로 이어 연다 */
@@ -183,7 +214,6 @@ export type ChatToExtension =
   /** 붙여넣기·끌어다 놓은 이미지. data는 base64(접두어 없이). 저장 뒤 입력창에 ![name](경로)를 넣는다 */
   | { type: 'attachImage'; name: string; mime: string; data: string }
   /** 파일 대화상자로 이미지를 고른다 */
-  | { type: 'pickImage' }
   /** 멈춘 자동 넘김을 이어 간다(체인을 새로 시작한다) */
   | { type: 'continueHandoff'; id: string }
   /** 지금 창은 그대로 두고 새 채팅 창을 연다 */
@@ -200,6 +230,8 @@ export interface ChatAgentInfo {
   installed: boolean;
   /** 지금 쓰는 모델. 없으면 CLI 기본값 */
   model?: string;
+  /** 고른 생각 깊이. 없으면 기본값 */
+  effort?: Effort;
   /** 고를 수 있는 모델 */
   models: ChatModelOption[];
 }

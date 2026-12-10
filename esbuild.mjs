@@ -58,6 +58,8 @@ const contexts = await Promise.all([
     platform: 'browser',
     format: 'iife',
     target: 'es2022',
+    // AI 대표 아이콘(SVG)은 글자로 넣어 화면에 직접 그린다(웹뷰 CSP가 외부 이미지를 막는다).
+    loader: { '.svg': 'text' },
     define: { 'process.env.NODE_ENV': production ? '"production"' : '"development"' },
   }),
 ]);

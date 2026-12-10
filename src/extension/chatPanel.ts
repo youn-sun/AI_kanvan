@@ -14,10 +14,10 @@ import { ChatRoom, ChatWorkspace } from '../orchestra/chat';
 import { CodexChatAgent } from '../orchestra/codexChat';
 import { loadConfig } from '../orchestra/config';
 import { listModels } from '../orchestra/models';
-import { AGENT_NAMES, APPROVAL_MODES, CHAT_IMAGE_DIR, CHAT_MODES, DEFAULT_APPROVAL_MODE, IMAGE_MIMES, MAX_IMAGE_BYTES, editorReference, imageExtension, type ChatAgentId, type ChatAgentInfo, type ChatModelOption, type ChatToExtension, type ChatToWebview } from '../shared/chat';
+import { AGENT_NAMES, APPROVAL_MODES, CHAT_IMAGE_DIR, CHAT_MODES, effortLevels, isEffort, DEFAULT_APPROVAL_MODE, IMAGE_MIMES, MAX_IMAGE_BYTES, editorReference, imageExtension, type ChatAgentId, type ChatAgentInfo, type ChatModelOption, type ChatToExtension, type ChatToWebview } from '../shared/chat';
 import { translate, type Locale } from '../shared/i18n';
 import { changesSince, restore, snapshot } from '../runner/checkpoint';
-import { applyChanges, chatWorktreePath, collectChanges, prepareWorktree, withRootLock } from '../runner/chatWorktree';
+import { applyChanges, chatWorktreePath, collectChanges, prepareWorktree, repoTop, withRootLock } from '../runner/chatWorktree';
 import { git, isTracked } from '../runner/git';
 import { resumeInTerminal } from '../runner/openSession';
 import { outboxFile } from '../runner/outbox';
@@ -309,7 +309,13 @@ export class ChatPanel implements vscode.Disposable {
         TOOL_IDS.map(async (id, i) => {
           const list = this.modelList(id, binaries[i]);
           const ready = wait ? await list : await Promise.race([list, Promise.resolve(undefined)]);
-          return { id, installed: !!binaries[i], model: models[id], models: ready ?? this.agents.find((a) => a.id === id)?.models ?? [] };
+          return {
+            id,
+            installed: !!binaries[i],
+            model: models[id],
+            effort: this.room?.state.efforts?.[id],
+            models: ready ?? this.agents.find((a) => a.id === id)?.models ?? [],
+          };
         }),
       );
     this.agents = await build(false);
@@ -325,6 +331,13 @@ export class ChatPanel implements vscode.Disposable {
     const room = await this.ensureRoom();
     room.setModel(id, model);
     await this.detect();
+    // 새 모델이 받지 않는 생각 깊이는 기본값으로 되돌린다(받지 않는 값을 보내면 매 턴 실패한다).
+    const info = this.agents.find((a) => a.id === id);
+    const effort = room.state.efforts?.[id];
+    if (effort && info && !effortLevels(id, info.models.find((m) => m.id === info.model)).includes(effort)) {
+      room.setEffort(id, undefined);
+      await this.detect();
+    }
     this.post();
   }
 
@@ -386,14 +399,18 @@ export class ChatPanel implements vscode.Disposable {
         worktrees: {
           enabled: () => this.d.chatWorktrees?.() ?? false,
           prepare: async (agent) => {
-            const cwd = chatWorktreePath(this.d.root, this.roomId, agent);
-            return { cwd, base: await prepareWorktree(this.d.root, cwd) };
+            // 작업 폴더가 저장소의 하위 폴더여도 worktree는 저장소 전체다. 에이전트는 worktree 안의 같은 하위 폴더에서 일한다.
+            const { top, prefix } = await this.repo();
+            const wt = chatWorktreePath(this.d.root, this.roomId, agent);
+            const base = await prepareWorktree(top, wt);
+            return { cwd: prefix ? path.join(wt, prefix) : wt, base };
           },
           collect: (cwd, base) => collectChanges(cwd, base),
           // 반영은 저장소 작업 트리를 쓰므로 되돌리기(복원)와 겹치지 않게 복원이 끝난 뒤 한다.
           apply: async (base, changes, force) => {
             await this.workspace.idleRestore();
-            return applyChanges(this.d.root, base, changes, force);
+            // 바뀐 파일 경로는 저장소 최상위 기준이다.
+            return applyChanges((await this.repo()).top, base, changes, force);
           },
         },
         // 어느 창에서든 파일 복원 중이면 에이전트 시작을 미룬다.
@@ -470,8 +487,29 @@ export class ChatPanel implements vscode.Disposable {
       void vscode.window.showInformationMessage(translate(this.d.locale, 'chat.openTerminalBusy', { agent: AGENT_NAMES[id] }));
       return;
     }
-    // 채팅 에이전트는 작업 폴더에서 돌므로 같은 폴더에서 열어야 CLI가 세션을 찾는다.
-    resumeInTerminal(id, binary, sessionId, this.d.root);
+    // 세션을 만든 폴더에서 열어야 CLI가 세션을 찾는다. 채팅 worktree를 쓰면 에이전트는 worktree에서 일했다.
+    resumeInTerminal(id, binary, sessionId, await this.sessionFolder(id, sessionId));
+  }
+
+  /**
+   * 세션을 만든 폴더. Claude는 ~/.claude/projects/<폴더 이름의 영숫자 밖을 -로 바꾼 것>/<세션>.jsonl에 저장하므로
+   * 저장소와 worktree 중 그 파일이 있는 쪽을 고른다. 그 밖의 CLI는 worktree가 있으면 worktree, 아니면 저장소.
+   */
+  private async sessionFolder(id: ChatAgentId, sessionId: string): Promise<string> {
+    const { prefix } = await this.repo();
+    const wtRoot = chatWorktreePath(this.d.root, this.roomId, id);
+    const worktree = prefix ? path.join(wtRoot, prefix) : wtRoot;
+    const hasWorktree = (this.d.chatWorktrees?.() ?? false) && !!(await fs.stat(worktree).catch(() => undefined))?.isDirectory();
+    if (id === 'claude') {
+      const projects = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
+      const owns = async (dir: string) => {
+        const real = await fs.realpath(dir).catch(() => dir);
+        return !!(await fs.stat(path.join(projects, real.replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`)).catch(() => undefined));
+      };
+      if (hasWorktree && (await owns(worktree))) return worktree;
+      if (await owns(this.d.root)) return this.d.root;
+    }
+    return hasWorktree ? worktree : this.d.root;
   }
 
   /**
@@ -496,6 +534,13 @@ export class ChatPanel implements vscode.Disposable {
   }
 
   /** 이 창의 채팅방 이름(worktree 경로에 쓴다). 기본 채팅은 main, 새 채팅 창은 대화 파일 이름 */
+  private repoInfo?: Promise<{ top: string; prefix: string }>;
+  /** 작업 폴더가 들어 있는 Git 저장소의 최상위와 하위 위치(한 번만 묻는다) */
+  private repo(): Promise<{ top: string; prefix: string }> {
+    this.repoInfo ??= repoTop(this.d.root).catch(() => ({ top: this.d.root, prefix: '' }));
+    return this.repoInfo;
+  }
+
   private get roomId(): string {
     return this.d.roomFile ? path.basename(this.d.roomFile, '.json') : 'main';
   }
@@ -505,6 +550,7 @@ export class ChatPanel implements vscode.Disposable {
     const binary = await findBinary(adapter, this.d.toolPaths()[id]);
     if (!binary) return undefined;
     const model = (await this.models())[id];
+    const effort = this.room?.state.efforts?.[id];
     if (id === 'codex' && !readOnly) {
       const store = this.d.context.globalState;
       const key = (id: string) => `codexChatApproval.${id}`;
@@ -514,6 +560,7 @@ export class ChatPanel implements vscode.Disposable {
         // 채팅 첨부 이미지는 저장소의 .agent-board/local에 있다(worktree 밖).
         imageRoot: this.d.root,
         model,
+        effort,
         sessionId,
         approvals: { has: (id) => store.get(key(id)) === true, add: (id) => store.update(key(id), true) },
       });
@@ -521,7 +568,7 @@ export class ChatPanel implements vscode.Disposable {
     // 자동 판단 모드면 Claude가 안전한 작업은 스스로 허용하고 나머지만 채팅에 묻게 auto 권한 모드로 띄운다.
     const autoClaude = id === 'claude' && !readOnly && (this.room?.state.approvalMode ?? DEFAULT_APPROVAL_MODE) === 'auto';
     const write = autoClaude ? { ...WRITE_OPTIONS[id], permissionMode: 'auto' } : WRITE_OPTIONS[id];
-    const options: Record<string, string> = { ...(readOnly ? (id === 'cursor' ? { mode: 'ask' } : {}) : write), ...(model ? { model } : {}) };
+    const options: Record<string, string> = { ...(readOnly ? (id === 'cursor' ? { mode: 'ask' } : {}) : write), ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
     const cli = () =>
       new CliAgent({
         id: 'coder',
@@ -543,6 +590,7 @@ export class ChatPanel implements vscode.Disposable {
       cwd,
       readOnly,
       model,
+      effort,
       sessionId,
       // ACP를 지원하지 않는 CLI면 기존 headless 방식으로 보낸다. 한 번 알리고 다시 시도하지 않는다.
       fallback: () => {
@@ -628,7 +676,14 @@ export class ChatPanel implements vscode.Disposable {
         // 확인 후에는 파일 복원이 끝나고 나서 새 에이전트 실행을 시작한다.
         // 어느 창에서든 복원 중이면 끝난 뒤에 시작한다. 기다리는 사이 창이 닫혔으면 보내지 않는다.
         await this.workspace.idleRestore();
-        if (this.disposed || !this.panel) return;
+        if (this.disposed || !this.panel) {
+          // 입력창은 이미 비워졌다. 쓴 내용을 잃지 않게 알리고 복사할 수 있게 한다.
+          const copy = translate(this.d.locale, 'chat.notSentCopy');
+          void vscode.window.showWarningMessage(translate(this.d.locale, 'chat.notSent'), copy).then((pick) => {
+            if (pick === copy) void vscode.env.clipboard.writeText(msg.text);
+          });
+          return;
+        }
         room.send(msg.text, msg.agent);
         break;
       case 'select':
@@ -652,11 +707,29 @@ export class ChatPanel implements vscode.Disposable {
       case 'stop':
         room.stop(msg.id);
         break;
-      case 'clear':
+      case 'clear': {
+        // 대화를 지우고 진행 중인 답을 멈추므로, 지울 대화가 있으면 먼저 묻는다(/clear를 실수로 보내도 잃지 않게).
+        if (room.state.messages.length) {
+          const running = room.state.messages.some((m) => m.status === 'running' || m.status === 'queued');
+          const ok = translate(this.d.locale, 'chat.clearOk');
+          const pick = await vscode.window.showWarningMessage(
+            translate(this.d.locale, running ? 'chat.clearAskRunning' : 'chat.clearAsk'),
+            { modal: true },
+            ok,
+          );
+          if (pick !== ok) break;
+        }
         await room.clear();
         break;
+      }
       case 'model':
         await this.setModel(msg.agent, msg.model);
+        break;
+      case 'effort':
+        if (msg.effort === '' || isEffort(msg.effort)) {
+          room.setEffort(msg.agent, msg.effort || undefined);
+          await this.detect();
+        }
         break;
       case 'openTerminal':
         await this.openTerminal(room, msg.agent);
@@ -720,38 +793,16 @@ export class ChatPanel implements vscode.Disposable {
         await this.insertImage(msg.name, IMAGE_MIMES[msg.mime]!, bytes);
         return;
       }
-      case 'pickImage': {
-        const picked = await vscode.window.showOpenDialog({
-          canSelectMany: true,
-          filters: { Images: [...Object.values(IMAGE_MIMES), 'jpeg'] },
-          openLabel: this.d.locale === 'ko' ? '첨부' : 'Attach',
-        });
-        for (const uri of picked ?? []) {
-          const ext = path.extname(uri.fsPath).slice(1).toLowerCase().replace('jpeg', 'jpg');
-          if (!Object.values(IMAGE_MIMES).includes(ext)) {
-            void vscode.window.showWarningMessage(translate(this.d.locale, 'chat.imageUnsupported'));
-            continue;
-          }
-          const file = await fs.open(uri.fsPath, 'r');
-          try {
-            if ((await file.stat()).size > MAX_IMAGE_BYTES) {
-              void vscode.window.showWarningMessage(translate(this.d.locale, 'chat.imageTooLarge'));
-              continue;
-            }
-            const bytes = await file.readFile();
-            if (bytes.length > MAX_IMAGE_BYTES) {
-              void vscode.window.showWarningMessage(translate(this.d.locale, 'chat.imageTooLarge'));
-              continue;
-            }
-            await this.insertImage(path.basename(uri.fsPath), ext, bytes);
-          } finally {
-            await file.close();
-          }
-        }
-        return;
-      }
       case 'openFile': {
-        const file = path.isAbsolute(msg.path) ? msg.path : path.join(this.d.root, msg.path);
+        if (typeof msg.path !== 'string' || !msg.path) break;
+        const file = path.resolve(this.d.root, msg.path);
+        // AI 답 속 링크가 작업 폴더 밖 파일(예: ~/.ssh)을 가리키면 열기 전에 묻는다.
+        const rel = path.relative(this.d.root, file);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) {
+          const open = translate(this.d.locale, 'chat.openOutsideConfirm');
+          const pick = await vscode.window.showWarningMessage(translate(this.d.locale, 'chat.openOutside', { path: file }), { modal: true }, open);
+          if (pick !== open) break;
+        }
         await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: true, viewColumn: vscode.ViewColumn.One });
         break;
       }

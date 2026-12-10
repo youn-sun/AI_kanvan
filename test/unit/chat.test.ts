@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { lineActivity } from '../../src/orchestra/activity';
-import { AbortedError, AgentError, toolKind, type Agent, type SendOptions } from '../../src/orchestra/agents';
+import { AbortedError, AgentError, filesOutside, toolKind, type Agent, type SendOptions } from '../../src/orchestra/agents';
 import { ChatRoom, autoApprove, buildPrompt, fitHistory, handoffMentions, mergeReply, namedAgents, parseMentions, type ChatAgentId, type ChatMessage } from '../../src/orchestra/chat';
 import { chatImages, chatModeOf, chatModeSettings, editorReference, imageExtension, orderForPermissions } from '../../src/shared/chat';
 import { CLAUDE_MODELS, parseCodexModels, parseCursorModels } from '../../src/orchestra/models';
@@ -263,7 +263,7 @@ describe('ChatRoom handoff', () => {
     expect(r.state.messages[2]!.replyTo).toBe(r.state.messages[1]!.id);
     // codex는 사용자 요청을 맥락으로, claude의 답을 이번 요청으로 받는다.
     expect(calls.codex[0]!.prompt).toContain('취약점 찾고');
-    expect(calls.codex[0]!.prompt).toContain('Claude Code hands this over to you (Codex)');
+    expect(calls.codex[0]!.prompt).toContain('Claude hands this over to you (Codex)');
     expect(calls.codex[0]!.prompt).toContain('F1~F2 교차검증');
     expect(calls.claude[0]!.prompt).toContain('Handoff: the user explicitly asked to involve Codex');
     // claude는 codex의 답을 받고 이어서 보고한다.
@@ -718,7 +718,7 @@ describe('ChatRoom', () => {
     // codex는 처음이라 소개와 함께, 앞선 사용자 요청과 claude의 답을 받는다.
     expect(calls.codex[0]!.prompt).toContain('shared chat room');
     expect(calls.codex[0]!.prompt).toContain('설계 잡아줘');
-    expect(calls.codex[0]!.prompt).toContain('[Claude Code]\nclaude 답 1');
+    expect(calls.codex[0]!.prompt).toContain('[Claude]\nclaude 답 1');
     // claude는 세션을 이어 가고, 자기가 못 본 것(사용자의 codex 요청과 codex의 답)만 받는다.
     const second = calls.claude[1]!;
     expect(second.sessionId).toBe('claude-s');
@@ -850,7 +850,7 @@ describe('chat models', () => {
       parseCodexModels(
         JSON.stringify({ models: [{ slug: 'gpt-6-sol', display_name: 'GPT-6-Sol', visibility: 'list' }, { slug: 'secret', visibility: 'hide' }] }),
       ),
-    ).toEqual([{ id: 'gpt-6-sol', label: 'GPT-6-Sol' }]);
+    ).toEqual([{ id: 'gpt-6-sol', label: 'GPT-6-Sol', family: 'Sol', version: '6' }]);
     expect(parseCodexModels('not json')).toEqual([]);
     const out = 'Available models\n\nauto - Auto (default)\nclaude-opus-5-5-high - Claude Opus 5.5 1M High\ngrok-4.7-low-fast - Grok 4.7 Low Fast​​\ncomposer-2.5 - Composer 2.5 (current)\n';
     expect(parseCursorModels(out)).toEqual([
@@ -961,5 +961,92 @@ describe('chat mode menu', () => {
     // Plan을 끄면(슬래시 명령) 전에 고른 승인 모드로 돌아간다.
     r.setAllowEdits(true);
     expect(chatModeOf(r.state)).toBe('nobreak');
+  });
+});
+
+describe('chat effort', () => {
+  it('stores and clears an effort per agent, and keeps it across a new chat', async () => {
+    const { r } = await room();
+    r.setEffort('claude', 'high');
+    r.setEffort('codex', 'low');
+    r.setEffort('codex', undefined);
+    expect(r.state.efforts).toEqual({ claude: 'high' });
+    await r.clear();
+    expect(r.state.efforts).toEqual({ claude: 'high' });
+  });
+});
+
+describe('permission scope and queue', () => {
+  const opts = [
+    { id: 'yes', name: 'Allow', kind: 'allow_once' },
+    { id: 'no', name: 'Reject', kind: 'reject_once' },
+  ];
+
+  it('treats paths outside the workspace, protected folders and unknown targets as outside', () => {
+    expect(filesOutside('/repo', ['src/a.ts'])).toBe(false);
+    expect(filesOutside('/repo', ['/repo/src/a.ts'])).toBe(false);
+    expect(filesOutside('/repo', ['/Users/me/.zshrc'])).toBe(true);
+    expect(filesOutside('/repo', ['../other/a.ts'])).toBe(true);
+    expect(filesOutside('/repo', ['.git/config'])).toBe(true);
+    expect(filesOutside('/repo', ['.claude/settings.local.json'])).toBe(true);
+    expect(filesOutside('/repo', [])).toBe(true);
+    // 링크로 들어온 같은 폴더(macOS /tmp → /private/tmp)는 안으로 본다.
+    expect(filesOutside('/tmp/repo', ['/private/tmp/repo/a.ts'], '/private/tmp/repo')).toBe(false);
+  });
+
+  it('never auto-approves outside file requests except in No break', () => {
+    const req = { title: 'Edit /Users/me/.zshrc', options: opts, kind: 'edit', outside: true };
+    expect(autoApprove('edits', req)).toBeUndefined();
+    expect(autoApprove('auto', req)).toBeUndefined();
+    expect(autoApprove('all', req)).toBe('yes');
+    expect(autoApprove('auto', { ...req, outside: false })).toBe('yes');
+  });
+
+  it('shows parallel requests one after another instead of denying the first', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-'));
+    const answers: (string | undefined)[] = [];
+    const agent: Agent = {
+      id: 'coder',
+      label: 'codex',
+      canReadFiles: true,
+      async send(_p: string, o: SendOptions) {
+        const [a, b] = await Promise.all([
+          o.onPermission!({ title: 'npm test', options: opts, kind: 'execute' }),
+          o.onPermission!({ title: 'npm run build', options: opts, kind: 'execute' }),
+        ]);
+        answers.push(a, b);
+        return { text: '끝', changes: [] };
+      },
+    };
+    const r = new ChatRoom({ cwd: dir, file: path.join(dir, 'c.json'), makeAgent: async () => agent, onChange: () => undefined });
+    r.send('@codex 테스트하고 빌드해');
+    const first = await waitUntil(() => r.state.messages.find((m) => m.permission));
+    expect([first.permission?.title, first.permission?.more]).toEqual(['npm test', 1]);
+    r.answerPermission(first.id, first.permission!.id, 'yes');
+    const second = await waitUntil(() => r.state.messages.find((m) => m.permission?.title === 'npm run build'));
+    expect(second.permission?.more).toBeUndefined();
+    r.answerPermission(second.id, second.permission!.id, 'no');
+    await r.idle();
+    expect(answers).toEqual(['yes', 'no']);
+  });
+
+  it('settles waiting requests when the mode menu switches to No break', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-'));
+    let answer: string | undefined;
+    const agent: Agent = {
+      id: 'coder',
+      label: 'codex',
+      canReadFiles: true,
+      async send(_p: string, o: SendOptions) {
+        answer = await o.onPermission!({ title: 'npm test', options: opts, kind: 'execute' });
+        return { text: '끝', changes: [] };
+      },
+    };
+    const r = new ChatRoom({ cwd: dir, file: path.join(dir, 'c.json'), makeAgent: async () => agent, onChange: () => undefined });
+    r.send('@codex 테스트해');
+    await waitUntil(() => r.state.messages.find((m) => m.permission));
+    r.setChatMode('nobreak');
+    await r.idle();
+    expect(answer).toBe('yes');
   });
 });

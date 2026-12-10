@@ -43,7 +43,40 @@ const COPIED_CONFIG = [
   path.join('.cursor', 'cli.json'),
 ];
 
+const CLAUDE_LOCAL = path.join('.claude', 'settings.local.json');
+
+/**
+ * from 설정의 permissions.allow 중 to에 없는 규칙을 to에 더한다. 다른 설정은 그대로 둔다.
+ * worktree에서 "항상 허용"한 규칙이 다음 턴의 설정 복사로 사라지지 않게 한다.
+ */
+export async function mergeAllowRules(from: string, to: string): Promise<string[]> {
+  const read = async (f: string) => JSON.parse(await fs.readFile(f, 'utf8')) as { permissions?: { allow?: unknown } };
+  const src = await read(from).catch(() => undefined);
+  const learned = Array.isArray(src?.permissions?.allow) ? src.permissions.allow.filter((r): r is string => typeof r === 'string') : [];
+  if (!learned.length) return [];
+  const dest = (await exists(to)) ? await read(to) : {};
+  const allow = Array.isArray(dest.permissions?.allow) ? (dest.permissions.allow as unknown[]) : [];
+  const added = learned.filter((r) => !allow.includes(r));
+  if (!added.length) return [];
+  const next = { ...dest, permissions: { ...(dest.permissions ?? {}), allow: [...allow, ...added] } };
+  await fs.mkdir(path.dirname(to), { recursive: true });
+  const tmp = `${to}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`);
+  await fs.rename(tmp, to);
+  return added;
+}
+
 const safe = (s: string) => s.replace(/[^\w.-]/g, '_').slice(0, 64) || 'room';
+
+/**
+ * 작업 폴더가 들어 있는 Git 저장소의 최상위와, 그 안에서 작업 폴더의 위치(prefix, "/"로 끝나거나 빈 문자열).
+ * worktree는 저장소 전체이고 바뀐 파일 경로도 최상위 기준이라, 반영은 최상위에 하고 에이전트는 worktree 안의 같은 위치에서 일한다.
+ */
+export async function repoTop(root: string): Promise<{ top: string; prefix: string }> {
+  const top = (await git(root, ['rev-parse', '--show-toplevel'])).trim();
+  const prefix = (await git(root, ['rev-parse', '--show-prefix'])).trim();
+  return { top: top || root, prefix };
+}
 
 /** 채팅방·에이전트의 worktree 위치. 카드 worktree와 같은 `<저장소>-worktrees/` 아래 */
 export function chatWorktreePath(root: string, roomId: string, agent: string): string {
@@ -81,6 +114,8 @@ export async function prepareWorktree(root: string, wt: string): Promise<string>
     const to = path.join(wt, l);
     if ((await exists(from)) && !(await exists(to))) await fs.symlink(from, to, 'dir').catch(() => undefined);
   }
+  // 지난 턴에 "항상 허용"으로 worktree 설정에 생긴 규칙을 저장소 설정으로 옮긴다(아래 복사가 덮어쓰기 전에).
+  await mergeAllowRules(path.join(wt, CLAUDE_LOCAL), path.join(root, CLAUDE_LOCAL)).catch(() => undefined);
   for (const c of COPIED_CONFIG) {
     const from = path.join(root, c);
     if (!(await exists(from))) continue;

@@ -18,7 +18,16 @@ function inline(text: string, key: string, onFile?: (path: string) => void): Rea
       const isPath = onFile && /^[\w./-]+\.[a-z0-9]{1,6}(:\d+)?$/i.test(code) && code.includes('/');
       out.push(
         isPath ? (
-          <code key={k} className="md-path" role="link" tabIndex={0} onClick={() => onFile!(code.replace(/:\d+$/, ''))}>
+          <code
+            key={k}
+            className="md-path"
+            role="link"
+            tabIndex={0}
+            onClick={() => onFile!(code.replace(/:\d+$/, ''))}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') onFile!(code.replace(/:\d+$/, ''));
+            }}
+          >
             {code}
           </code>
         ) : (
@@ -87,7 +96,10 @@ export function Markdown({ text, onFile }: { text: string; onFile?: (path: strin
       continue;
     }
     const para: string[] = [];
-    while (i < lines.length && lines[i]!.trim() && !/^\s*(```|#{1,6}\s|>|[-*+]\s|\d+[.)]\s)/.test(lines[i]!)) para.push(lines[i++]!);
+    // 제목은 줄 맨 앞의 #만 받으므로 문단 끝 판정도 같게 한다(들여쓴 "  # x"를 둘 다 안 받으면 같은 줄에서 끝없이 돈다).
+    while (i < lines.length && lines[i]!.trim() && !/^(\s*```|#{1,6}\s|\s*>|\s*[-*+]\s|\s*\d+[.)]\s)/.test(lines[i]!)) para.push(lines[i++]!);
+    // 어떤 경우에도 최소 한 줄은 읽고 넘어간다.
+    if (!para.length) para.push(lines[i++]!);
     const k = key();
     blocks.push(
       <p key={k}>

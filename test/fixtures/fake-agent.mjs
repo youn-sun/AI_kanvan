@@ -43,6 +43,23 @@ if (mode === 'hang') {
 } else if (mode === 'fail') {
   console.error('fake failure');
   process.exit(2);
+} else if (mode === 'stubborn') {
+  // 중지 신호를 모두 무시한다(SIGKILL로만 끝난다).
+  process.on('SIGINT', () => undefined);
+  process.on('SIGTERM', () => undefined);
+  setInterval(() => {}, 1000);
+} else if (mode === 'holdpipe') {
+  // 출력을 물려받은 손자 프로세스를 남기고, 중지 신호에 바로 끝난다(close가 오지 않는다).
+  const { spawn } = await import('node:child_process');
+  const grandchild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+  writeFileSync(path.join(state, 'grandchild.pid'), String(grandchild.pid));
+  process.on('SIGINT', () => process.exit(130));
+  setInterval(() => {}, 1000);
+} else if (mode === 'workfail') {
+  // 도구를 쓴 뒤(일을 시작한 뒤) 실패한다.
+  emit({ type: 'assistant', session_id: session, message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }] } });
+  emit({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: session, result: '' });
+  process.exit(1);
 } else if (readOnly) {
   const file = path.join(state, 'verdicts.json');
   const queue = JSON.parse(readFileSync(file, 'utf8'));
