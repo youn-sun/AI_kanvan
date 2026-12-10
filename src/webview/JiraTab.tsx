@@ -124,6 +124,7 @@ export function JiraTab({ view, card, state }: { view: CardView; card: Card; sta
   return (
     <DraftForm
       dir={dir}
+      account={state.jiraAccount}
       loaded={loaded}
       onChange={(draft) => setLoaded({ ...loaded, draft })}
       onReload={load}
@@ -141,6 +142,7 @@ export function JiraTab({ view, card, state }: { view: CardView; card: Card; sta
 
 function DraftForm({
   dir,
+  account,
   loaded,
   onChange,
   onReload,
@@ -150,6 +152,7 @@ function DraftForm({
   linkForm,
 }: {
   dir: string;
+  account: string;
   loaded: Loaded;
   onChange: (d: TicketDraft) => void;
   onReload: () => void;
@@ -221,6 +224,10 @@ function DraftForm({
         <label className="inline">
           <input type="checkbox" checked={d.deploy} onChange={(e) => set({ deploy: e.target.checked })} />
           {t('jira.deploy')}
+        </label>
+        <label className="inline">
+          <input type="checkbox" checked={!!d.assignToMe} onChange={(e) => set({ assignToMe: e.target.checked })} />
+          {t('jira.assignToMe', { email: account })}
         </label>
       </div>
       <TextField label={t('jira.notes')} value={d.notes} rows={2} onChange={(notes) => set({ notes })} />

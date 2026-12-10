@@ -43,6 +43,8 @@ export interface TicketDraft {
   review: boolean;
   /** 배포가 필요한 작업이면 배포 조건을 완료 기준에 넣는다 */
   deploy: boolean;
+  /** 연결한 계정을 담당자로 지정한다 */
+  assignToMe?: boolean;
 }
 
 export const SECTION = { background: '배경·목적', todo: '할 일', criteria: '완료 기준', notes: '참고·확인 사항' } as const;
@@ -307,7 +309,14 @@ export function ticketAdf(d: TicketDraft, newId: () => string, tasks = true): No
 }
 
 /** 이슈 생성 요청 본문. 담당자는 Jira 자동화가 정하므로 넣지 않는다. */
-export function issuePayload(d: TicketDraft, settings: JiraSettings, types: JiraIssueType[], newId: () => string, tasks = true): Node {
+export function issuePayload(
+  d: TicketDraft,
+  settings: JiraSettings,
+  types: JiraIssueType[],
+  newId: () => string,
+  tasks = true,
+  assigneeId?: string,
+): Node {
   const type = types.find((t) => t.id === d.typeId);
   const fields: Node = {
     project: { key: settings.projectKey.trim() },
@@ -317,6 +326,7 @@ export function issuePayload(d: TicketDraft, settings: JiraSettings, types: Jira
   };
   // 유형에 있는 필드만 보낸다. 버그·기타에 작업의 업무 구분을 보내지 않는다.
   for (const f of type?.fields ?? []) if (d.fieldValues[f.id]) fields[f.id] = { id: d.fieldValues[f.id] };
+  if (assigneeId) fields.assignee = { accountId: assigneeId };
   return { fields };
 }
 
