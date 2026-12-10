@@ -319,6 +319,7 @@ button.example:hover { border-color: var(--focus); }
   border-radius: 0 999px 999px 0;
 }
 .model-missing { color: var(--vscode-editorWarning-foreground); margin-right: 4px; }
+.run-plan { font-weight: 600; }
 .error-hint { margin: 4px 0 0; font-size: 12px; color: var(--vscode-descriptionForeground); }
 .pick-model:hover { color: var(--vscode-foreground); background: var(--vscode-list-hoverBackground); }
 .pick-model[aria-expanded='true'] { color: var(--vscode-foreground); }

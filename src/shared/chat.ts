@@ -59,6 +59,8 @@ export interface ChatMessage {
   endedAt?: string;
   /** 에이전트 메시지: 답한 모델. 비어 있으면 CLI 기본 모델 */
   model?: string;
+  /** 에이전트 메시지: Plan 모드(읽기 전용)에서 쓴 답. ran은 "이 계획대로 실행"을 누른 시각 */
+  plan?: { ran?: string };
   usage?: AgentUsage;
 }
 
@@ -203,6 +205,7 @@ export type ChatToExtension =
   | { type: 'approvalMode'; mode: ApprovalMode }
   /** 모드 메뉴(파일 수정 허용과 승인 모드를 함께 바꾼다) */
   | { type: 'chatMode'; mode: ChatMode }
+  | { type: 'runPlan'; id: string }
   | { type: 'parallel'; on: boolean }
   | { type: 'liveReview'; on: boolean; reviewer?: ChatAgentId }
   | { type: 'stop'; id?: string }

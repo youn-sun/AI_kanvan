@@ -747,6 +747,10 @@ export class ChatPanel implements vscode.Disposable {
       case 'chatMode':
         if (CHAT_MODES.includes(msg.mode)) room.setChatMode(msg.mode);
         break;
+      case 'runPlan':
+        await this.workspace.idleRestore();
+        room.runPlan(msg.id, translate(this.d.locale, 'chat.runPlanText'));
+        break;
       case 'parallel':
         room.setParallel(msg.on);
         break;

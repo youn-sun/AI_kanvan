@@ -962,6 +962,26 @@ describe('chat mode menu', () => {
     r.setAllowEdits(true);
     expect(chatModeOf(r.state)).toBe('nobreak');
   });
+
+  it('runs a Plan reply with the agent that wrote it, back in the mode used before Plan', async () => {
+    const { r, calls } = await room();
+    r.setChatMode('ask');
+    r.setChatMode('plan');
+    r.send('@codex 계획만 세워 줘');
+    await r.idle();
+    const plan = r.state.messages.find((m) => m.from === 'codex')!;
+    expect(plan.plan).toEqual({});
+    expect(calls.codex[0].readOnly).toBe(true);
+    expect(r.runPlan(plan.id, '위 계획대로 진행해 주세요.')).toBeDefined();
+    await r.idle();
+    expect(chatModeOf(r.state)).toBe('ask');
+    expect(calls.codex[1].readOnly).toBe(false);
+    expect(calls.claude).toHaveLength(0);
+    expect(plan.plan?.ran).toBeTruthy();
+    // 한 번만 실행한다. 수정 모드에서 쓴 답은 계획이 아니다.
+    expect(r.runPlan(plan.id, 'again')).toBeUndefined();
+    expect(r.state.messages.at(-1)!.plan).toBeUndefined();
+  });
 });
 
 describe('chat effort', () => {

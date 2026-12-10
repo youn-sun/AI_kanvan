@@ -358,8 +358,14 @@ function Message({
             </button>
           </>
         )}
+        {m.plan?.ran && <span className="badge">{t('chat.planRan')}</span>}
         {!active && m.text && (
           <span className="actions">
+            {m.plan && !m.plan.ran && m.status === 'done' && (
+              <button className="link run-plan" title={t('chat.runPlanHint')} onClick={() => send({ type: 'runPlan', id: m.id })}>
+                {t('chat.runPlan')}
+              </button>
+            )}
             {m.checkpoint && !!m.changes?.length && (
               <button className="link" title={t('chat.rewindHint')} onClick={() => send({ type: 'rewind', id: m.id })}>
                 {t('chat.rewind')}

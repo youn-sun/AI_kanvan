@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { TOOL_IDS } from '../core/types';
-import { AGENT_NAMES, chatImages, handoffMentions, namedAgents, parseMentions, DEFAULT_APPROVAL_MODE, chatModeSettings, type ApprovalMode, type ChatMode, type Effort, type ChatAgentId, type ChatMessage, type ChatState } from '../shared/chat';
+import { AGENT_NAMES, chatImages, chatModeOf, handoffMentions, namedAgents, parseMentions, DEFAULT_APPROVAL_MODE, chatModeSettings, type ApprovalMode, type ChatMode, type Effort, type ChatAgentId, type ChatMessage, type ChatState } from '../shared/chat';
 import { lineActivity } from './activity';
 import { AbortedError, type Agent, type PermissionRequest } from './agents';
 import { commandFromTitle, isReadOnlyCommand } from './safeCommand';
@@ -401,6 +401,18 @@ export class ChatRoom {
     this.changed();
   }
 
+  /**
+   * Plan 모드에서 쓴 계획을 실행한다: 수정 모드로 돌아가고(Plan 전에 쓰던 승인 모드 그대로)
+   * 그 계획을 쓴 에이전트에게 실행을 요청한다. 계획은 이미 그 세션의 대화에 있다.
+   */
+  runPlan(replyId: string, text: string): ChatMessage | undefined {
+    const plan = this.state.messages.find((m) => m.id === replyId);
+    if (!plan?.plan || plan.plan.ran || plan.status !== 'done' || plan.from === 'user') return undefined;
+    plan.plan.ran = new Date().toISOString();
+    this.setChatMode(chatModeOf({ allowEdits: true, approvalMode: this.state.approvalMode }));
+    return this.send(text, plan.from);
+  }
+
   setApprovalMode(mode: ApprovalMode): void {
     this.state.approvalMode = mode;
     this.recheckPermissions();
@@ -710,7 +722,7 @@ export class ChatRoom {
     }
     const controller = new AbortController();
     this.running.set(reply.id, controller);
-    Object.assign(reply, { status: 'running', at: new Date().toISOString() });
+    Object.assign(reply, { status: 'running', at: new Date().toISOString(), ...(this.state.allowEdits ? {} : { plan: {} }) });
     this.changed();
     try {
       const text = await this.ask(id, request, reply, root, controller.signal, true);
