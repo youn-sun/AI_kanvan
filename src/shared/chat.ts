@@ -37,8 +37,13 @@ export interface ChatMessage {
   status?: MessageStatus;
   /** 진행 중 마지막 활동 (예: "$ npm test") */
   activity?: string;
+  /**
+   * 6단계: 에이전트 worktree의 변경을 저장소에 반영하지 못하고 멈춤(저장소의 같은 파일이 그사이 바뀜).
+   * 사람이 덮어써서 적용하거나 버린다. base·tree는 git tree 해시다
+   */
+  worktreeApply?: { base: string; tree: string; files: string[]; conflicts: string[] };
   /** 에이전트가 도구 실행 권한을 묻는 중(ACP). 채팅에서 선택지로 답한다 */
-  permission?: { id: string; title: string; options: { id: string; name: string; kind: string }[] };
+  permission?: { id: string; title: string; options: { id: string; name: string; kind: string }[]; kind?: string };
   /** 고친 파일 */
   changes?: string[];
   error?: string;
@@ -56,6 +61,8 @@ export interface ChatState {
   delivered: Partial<Record<ChatAgentId, string[]>>;
   /** 파일 수정 허용 */
   allowEdits: boolean;
+  /** 에이전트의 권한 요청을 어디까지 묻지 않고 허용할지. 없으면 edits(파일 읽기·수정은 자동, 명령은 묻는다) */
+  approvalMode?: ApprovalMode;
   /** 멘션이 없을 때 받을 에이전트 */
   selected: ChatAgentId;
   /** 채팅에서 고른 에이전트별 모델. 빈 문자열은 CLI 기본값, 없으면 설정 파일의 값을 쓴다. */
@@ -151,6 +158,9 @@ export type ChatToExtension =
   | { type: 'send'; text: string; agent: ChatAgentId }
   | { type: 'select'; agent: ChatAgentId }
   | { type: 'allowEdits'; on: boolean }
+  | { type: 'approvalMode'; mode: ApprovalMode }
+  /** 모드 메뉴(파일 수정 허용과 승인 모드를 함께 바꾼다) */
+  | { type: 'chatMode'; mode: ChatMode }
   | { type: 'parallel'; on: boolean }
   | { type: 'liveReview'; on: boolean; reviewer?: ChatAgentId }
   | { type: 'stop'; id?: string }
@@ -164,6 +174,8 @@ export type ChatToExtension =
   | { type: 'openTerminal'; agent: ChatAgentId }
   /** 답(id)이 묻는 권한 요청(permissionId)에 고른 선택지로 답한다. optionId가 없으면 취소 */
   | { type: 'answerPermission'; id: string; permissionId: string; optionId?: string }
+  /** 멈춘 worktree 반영을 정한다: 덮어써서 적용하거나 버린다 */
+  | { type: 'resolveWorktree'; id: string; action: 'apply' | 'discard' }
   /** 마지막으로 보던 편집기의 파일·선택 영역을 입력창에 참조로 넣는다 */
   | { type: 'attachEditor' }
   /** 📎 버튼. 편집기 없이 Finder에서 파일·폴더를 고른다 */
@@ -247,4 +259,33 @@ export function editorReference(relPath: string, startLine?: number, endLine?: n
 /** 승인을 기다리는 답은 맨 아래로 옮긴다(나머지는 원래 순서). 답하면 permission이 사라져 원래 자리로 돌아간다 */
 export function orderForPermissions(messages: ChatMessage[]): { m: ChatMessage; pinned: boolean }[] {
   return [...messages.filter((m) => !m.permission).map((m) => ({ m, pinned: false })), ...messages.filter((m) => m.permission).map((m) => ({ m, pinned: true }))];
+}
+
+/**
+ * 권한 요청 승인 모드: 모두 묻기 · 파일 읽기·수정은 자동 · 자동 판단 · 모두 자동.
+ * 자동 판단(auto)은 Claude Code를 auto 권한 모드로 띄워 Claude가 안전한 작업은 스스로 허용하고, 그 밖의 요청만 채팅에 올린다.
+ * 올라온 요청과 다른 에이전트의 요청은 "파일 수정은 자동"과 같은 기준으로 다룬다.
+ */
+export type ApprovalMode = 'ask' | 'edits' | 'auto' | 'all';
+export const APPROVAL_MODES: ApprovalMode[] = ['ask', 'edits', 'auto', 'all'];
+export const DEFAULT_APPROVAL_MODE: ApprovalMode = 'auto';
+
+/**
+ * 채팅 위쪽의 모드 메뉴 하나. 파일 수정 허용(allowEdits)과 승인 모드(approvalMode)를 함께 정한다.
+ * - ask: 수정 허용, 매번 묻기 · smart: 수정 허용, 자동 판단 · nobreak: 수정 허용, 모두 자동 · plan: 읽기 전용
+ * 예전의 "파일 수정은 자동"(edits)은 smart로 보인다.
+ */
+export type ChatMode = 'ask' | 'smart' | 'nobreak' | 'plan';
+export const CHAT_MODES: ChatMode[] = ['ask', 'smart', 'nobreak', 'plan'];
+
+export function chatModeOf(s: { allowEdits: boolean; approvalMode?: ApprovalMode }): ChatMode {
+  if (!s.allowEdits) return 'plan';
+  const m = s.approvalMode ?? DEFAULT_APPROVAL_MODE;
+  return m === 'ask' ? 'ask' : m === 'all' ? 'nobreak' : 'smart';
+}
+
+/** 모드가 정하는 두 값. plan은 승인 모드를 바꾸지 않는다(다시 수정 모드로 돌아올 때 그대로 쓴다) */
+export function chatModeSettings(mode: ChatMode): { allowEdits: boolean; approvalMode?: ApprovalMode } {
+  if (mode === 'plan') return { allowEdits: false };
+  return { allowEdits: true, approvalMode: mode === 'ask' ? 'ask' : mode === 'nobreak' ? 'all' : 'auto' };
 }

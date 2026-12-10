@@ -42,6 +42,7 @@ export function activate(context: vscode.ExtensionContext): { controller?: Board
     toolPaths: toolPathsSetting,
     models: () => vscode.workspace.getConfiguration('agentBoard').get<Partial<Record<ToolId, string>>>('chatModels') ?? {},
     cursorAcp: () => vscode.workspace.getConfiguration('agentBoard').get<boolean>('cursorAcp') ?? true,
+    chatWorktrees: () => vscode.workspace.getConfiguration('agentBoard').get<boolean>('chatWorktrees') ?? false,
     newChat: () => void openNewChat(),
   });
   // 지금 창은 그대로 두고 빈 대화로 새 창을 연다.

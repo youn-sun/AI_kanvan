@@ -621,6 +621,8 @@ export class AcpAgent implements Agent {
     let current = '';
     const changes = new Set<string>();
     const titles = new Map<string, string>();
+    /** 도구 호출 ID → 종류(read·edit·execute 등). 권한 요청에 종류가 없으면 이것을 쓴다 */
+    const kinds = new Map<string, string>();
     /** 취소가 시작됨(Stop 또는 시간 초과). 이후의 권한 요청과 늦은 완료 응답은 받아들이지 않는다 */
     let cancelling = false;
     const flush = () => {
@@ -644,6 +646,7 @@ export class AcpAgent implements Agent {
           const id = str(u.toolCallId) ?? '';
           const title = str(u.title) ?? titles.get(id);
           if (title) titles.set(id, title);
+          if (str(u.kind)) kinds.set(id, str(u.kind)!);
           if (u.sessionUpdate === 'tool_call') {
             flush();
             if (title) opts.onLine?.(progressLine({ activity: title.slice(0, 120) }));
@@ -675,9 +678,10 @@ export class AcpAgent implements Agent {
         return id ? [{ id, name: str(o.name) ?? id, kind: str(o.kind) ?? '' }] : [];
       });
       const title = str(call.title) ?? titles.get(str(call.toolCallId) ?? '') ?? 'Tool call';
+      const kind = str(call.kind) ?? kinds.get(str(call.toolCallId) ?? '');
       const answer = await new Promise<string | undefined>((resolve) => {
         cancelPermission = () => resolve(undefined);
-        void opts.onPermission!({ title, options }).then(resolve, () => resolve(undefined));
+        void opts.onPermission!({ title, options, ...(kind ? { kind } : {}) }).then(resolve, () => resolve(undefined));
       });
       cancelPermission = undefined;
       // 사람이 고르는 사이 취소가 시작됐으면 고른 답을 버린다.

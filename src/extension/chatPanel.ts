@@ -14,9 +14,10 @@ import { ChatRoom, ChatWorkspace } from '../orchestra/chat';
 import { CodexChatAgent } from '../orchestra/codexChat';
 import { loadConfig } from '../orchestra/config';
 import { listModels } from '../orchestra/models';
-import { AGENT_NAMES, CHAT_IMAGE_DIR, IMAGE_MIMES, MAX_IMAGE_BYTES, editorReference, imageExtension, type ChatAgentId, type ChatAgentInfo, type ChatModelOption, type ChatToExtension, type ChatToWebview } from '../shared/chat';
+import { AGENT_NAMES, APPROVAL_MODES, CHAT_IMAGE_DIR, CHAT_MODES, DEFAULT_APPROVAL_MODE, IMAGE_MIMES, MAX_IMAGE_BYTES, editorReference, imageExtension, type ChatAgentId, type ChatAgentInfo, type ChatModelOption, type ChatToExtension, type ChatToWebview } from '../shared/chat';
 import { translate, type Locale } from '../shared/i18n';
 import { changesSince, restore, snapshot } from '../runner/checkpoint';
+import { applyChanges, chatWorktreePath, collectChanges, prepareWorktree, withRootLock } from '../runner/chatWorktree';
 import { git, isTracked } from '../runner/git';
 import { resumeInTerminal } from '../runner/openSession';
 import { outboxFile } from '../runner/outbox';
@@ -77,6 +78,8 @@ export interface ChatPanelDeps {
   models: () => Partial<Record<ToolId, string>>;
   /** Cursor를 상주 ACP 프로세스로 쓴다. 지원하지 않는 CLI면 자동으로 headless 방식으로 돌아간다. 없으면 true */
   cursorAcp?: () => boolean;
+  /** 6단계: 쓰기 모드에서 에이전트마다 worktree에서 일한다. 없으면 false */
+  chatWorktrees?: () => boolean;
   /** 이 창의 대화를 저장할 파일. 없으면 기본 대화(room.json). 새 채팅 창은 각자 파일을 쓴다 */
   roomFile?: string;
   /** 창 제목. 없으면 "AI Chat" */
@@ -221,7 +224,8 @@ export class ChatPanel implements vscode.Disposable {
       return;
     }
     const tree = m.checkpoint.tree;
-    const done = await this.workspace.lockRestore(() => restore(this.d.root, tree, current));
+    // 되돌리기는 worktree 반영과 같은 저장소 잠금 안에서 한다(둘 다 작업 트리를 쓴다).
+    const done = await this.workspace.lockRestore(() => withRootLock(this.d.root, () => restore(this.d.root, tree, current)));
     if (!done) {
       void vscode.window.showWarningMessage(ko ? '작업 트리가 바뀌었어요. 되돌릴 파일을 다시 확인해 주세요.' : 'The working tree changed. Review the files again before rewinding.');
       return;
@@ -376,12 +380,27 @@ export class ChatPanel implements vscode.Disposable {
       const room = new ChatRoom({
         cwd: this.d.root,
         file: this.d.roomFile ?? path.join(this.dir, 'room.json'),
-        makeAgent: (id, readOnly, sessionId) => this.makeAgent(id, readOnly, sessionId),
+        makeAgent: (id, readOnly, sessionId, cwd) => this.makeAgent(id, readOnly, sessionId, cwd),
         checkpoint: () => snapshot(this.d.root),
+        // 6단계: 쓰기 모드에서 에이전트마다 worktree(채팅방 + 에이전트)에서 일한다. 설정으로 켠다(기본 꺼짐).
+        worktrees: {
+          enabled: () => this.d.chatWorktrees?.() ?? false,
+          prepare: async (agent) => {
+            const cwd = chatWorktreePath(this.d.root, this.roomId, agent);
+            return { cwd, base: await prepareWorktree(this.d.root, cwd) };
+          },
+          collect: (cwd, base) => collectChanges(cwd, base),
+          // 반영은 저장소 작업 트리를 쓰므로 되돌리기(복원)와 겹치지 않게 복원이 끝난 뒤 한다.
+          apply: async (base, changes, force) => {
+            await this.workspace.idleRestore();
+            return applyChanges(this.d.root, base, changes, force);
+          },
+        },
         // 어느 창에서든 파일 복원 중이면 에이전트 시작을 미룬다.
         beforeStart: () => this.workspace.idleRestore(),
         liveReview: {
-          diff: (files) => liveDiff(this.d.root, files),
+          // 작성자가 worktree에서 일하면 그 worktree의 diff를 본다(아직 저장소에 반영 전이다).
+          diff: (files, cwd) => liveDiff(cwd ?? this.d.root, files),
           // 보드의 Hook 스크립트가 다음 PostToolUse 때 이 파일을 읽어 작성자 맥락에 넣는다 (runStore.pushOutbox와 같은 형식).
           deliver: async (tool, sessionId, text) => {
             const file = outboxFile(path.join(this.d.root, '.agent-board', 'local', 'outbox'), tool, sessionId);
@@ -394,7 +413,7 @@ export class ChatPanel implements vscode.Disposable {
             await writeFileAtomic(file, toJson({ messages: [...messages, text] }));
           },
           // Cursor ACP 세션에서는 Hook이 돌지 않아 작업 도중 피드백을 넣을 수 없다. 넣지 않고 "다음 요청에 전달"로 표시한다.
-          canDeliver: (tool, sessionId) => !(tool === 'cursor' && this.acp?.host.open.has(sessionId)),
+          canDeliver: (tool, sessionId) => !(tool === 'cursor' && [...this.acps.values()].some((a) => a.host.open.has(sessionId))),
           undeliver: async (tool, sessionId) => {
             const file = outboxFile(path.join(this.d.root, '.agent-board', 'local', 'outbox'), tool, sessionId);
             const text = await readTextIfExists(file);
@@ -436,7 +455,7 @@ export class ChatPanel implements vscode.Disposable {
       return;
     }
     // ACP로 만든 Cursor 세션은 일반 채팅과 따로 저장돼 `--resume`이 못 찾을 수 있다. 알리고 고르게 한다.
-    if (id === 'cursor' && this.acp && !this.acp.host.unsupported) {
+    if (id === 'cursor' && [...this.acps.values()].some((a) => !a.host.unsupported)) {
       const anyway = translate(this.d.locale, 'chat.openTerminalAnyway');
       const pick = await vscode.window.showWarningMessage(translate(this.d.locale, 'chat.openTerminalAcp'), { modal: true }, anyway);
       if (pick !== anyway) return;
@@ -455,15 +474,33 @@ export class ChatPanel implements vscode.Disposable {
     resumeInTerminal(id, binary, sessionId, this.d.root);
   }
 
-  /** Cursor 상주 ACP 프로세스(채팅 창마다 하나). 바이너리가 바뀌면 새로 띄운다 */
-  private acp?: { binary: string; host: AcpHost };
+  /**
+   * Cursor 상주 ACP 프로세스. 작업 폴더마다 하나(ACP 프로세스는 띄울 때 폴더가 정해진다).
+   * worktree를 쓰지 않으면 저장소 폴더 하나뿐이다. 바이너리가 바뀌면 새로 띄운다
+   */
+  private readonly acps = new Map<string, { binary: string; host: AcpHost }>();
 
   private closeAcp(): void {
-    this.acp?.host.dispose();
-    this.acp = undefined;
+    for (const a of this.acps.values()) a.host.dispose();
+    this.acps.clear();
   }
 
-  private async makeAgent(id: ChatAgentId, readOnly: boolean, sessionId: string | undefined) {
+  private acpFor(binary: string, cwd: string): AcpHost {
+    const cur = this.acps.get(cwd);
+    if (cur?.binary === binary) return cur.host;
+    cur?.host.dispose();
+    const host = new AcpHost(binary, cwd);
+    this.acps.set(cwd, { binary, host });
+    this.log.info(`cursor: resident ACP process (${binary} acp) in ${cwd}`);
+    return host;
+  }
+
+  /** 이 창의 채팅방 이름(worktree 경로에 쓴다). 기본 채팅은 main, 새 채팅 창은 대화 파일 이름 */
+  private get roomId(): string {
+    return this.d.roomFile ? path.basename(this.d.roomFile, '.json') : 'main';
+  }
+
+  private async makeAgent(id: ChatAgentId, readOnly: boolean, sessionId: string | undefined, cwd = this.d.root) {
     const adapter = ADAPTERS[id];
     const binary = await findBinary(adapter, this.d.toolPaths()[id]);
     if (!binary) return undefined;
@@ -473,37 +510,37 @@ export class ChatPanel implements vscode.Disposable {
       const key = (id: string) => `codexChatApproval.${id}`;
       return new CodexChatAgent({
         binary,
-        cwd: this.d.root,
+        cwd,
+        // 채팅 첨부 이미지는 저장소의 .agent-board/local에 있다(worktree 밖).
+        imageRoot: this.d.root,
         model,
         sessionId,
         approvals: { has: (id) => store.get(key(id)) === true, add: (id) => store.update(key(id), true) },
       });
     }
-    const options: Record<string, string> = { ...(readOnly ? (id === 'cursor' ? { mode: 'ask' } : {}) : WRITE_OPTIONS[id]), ...(model ? { model } : {}) };
+    // 자동 판단 모드면 Claude가 안전한 작업은 스스로 허용하고 나머지만 채팅에 묻게 auto 권한 모드로 띄운다.
+    const autoClaude = id === 'claude' && !readOnly && (this.room?.state.approvalMode ?? DEFAULT_APPROVAL_MODE) === 'auto';
+    const write = autoClaude ? { ...WRITE_OPTIONS[id], permissionMode: 'auto' } : WRITE_OPTIONS[id];
+    const options: Record<string, string> = { ...(readOnly ? (id === 'cursor' ? { mode: 'ask' } : {}) : write), ...(model ? { model } : {}) };
     const cli = () =>
       new CliAgent({
         id: 'coder',
         label: id,
         adapter,
         binary,
-        cwd: this.d.root,
+        cwd,
         readOnly,
         options,
         logDir: path.join(this.dir, 'logs'),
         sessionId,
       });
     if (id !== 'cursor' || !(this.d.cursorAcp?.() ?? true)) return cli();
-    if (this.acp?.binary !== binary) {
-      this.closeAcp();
-      this.acp = { binary, host: new AcpHost(binary, this.d.root) };
-      this.log.info(`cursor: resident ACP process (${binary} acp)`);
-    }
-    const host = this.acp.host;
+    const host = this.acpFor(binary, cwd);
     return new AcpAgent({
       id: 'coder',
       label: id,
       host,
-      cwd: this.d.root,
+      cwd,
       readOnly,
       model,
       sessionId,
@@ -600,6 +637,12 @@ export class ChatPanel implements vscode.Disposable {
       case 'allowEdits':
         room.setAllowEdits(msg.on);
         break;
+      case 'approvalMode':
+        if (APPROVAL_MODES.includes(msg.mode)) room.setApprovalMode(msg.mode);
+        break;
+      case 'chatMode':
+        if (CHAT_MODES.includes(msg.mode)) room.setChatMode(msg.mode);
+        break;
       case 'parallel':
         room.setParallel(msg.on);
         break;
@@ -617,6 +660,9 @@ export class ChatPanel implements vscode.Disposable {
         break;
       case 'openTerminal':
         await this.openTerminal(room, msg.agent);
+        break;
+      case 'resolveWorktree':
+        await room.resolveWorktree(msg.id, msg.action);
         break;
       case 'answerPermission':
         room.answerPermission(msg.id, msg.permissionId, msg.optionId);

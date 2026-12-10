@@ -3,9 +3,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { lineActivity } from '../../src/orchestra/activity';
-import { AbortedError, AgentError, type Agent, type SendOptions } from '../../src/orchestra/agents';
-import { ChatRoom, fitHistory, handoffMentions, mergeReply, namedAgents, parseMentions, type ChatAgentId, type ChatMessage } from '../../src/orchestra/chat';
-import { chatImages, editorReference, imageExtension, orderForPermissions } from '../../src/shared/chat';
+import { AbortedError, AgentError, toolKind, type Agent, type SendOptions } from '../../src/orchestra/agents';
+import { ChatRoom, autoApprove, buildPrompt, fitHistory, handoffMentions, mergeReply, namedAgents, parseMentions, type ChatAgentId, type ChatMessage } from '../../src/orchestra/chat';
+import { chatImages, chatModeOf, chatModeSettings, editorReference, imageExtension, orderForPermissions } from '../../src/shared/chat';
 import { CLAUDE_MODELS, parseCodexModels, parseCursorModels } from '../../src/orchestra/models';
 
 interface Call {
@@ -870,5 +870,96 @@ describe('pinning replies that wait for approval', () => {
     expect(order.map((o) => [o.m.id, o.pinned])).toEqual([['a', false], ['c', false], ['b', true], ['d', true]]);
     // 답하면(permission이 사라지면) 원래 자리로 돌아간다.
     expect(orderForPermissions([msg('a'), msg('b'), msg('c')]).map((o) => o.m.id)).toEqual(['a', 'b', 'c']);
+  });
+});
+
+describe('chat approval modes', () => {
+  const opts = [
+    { id: 'yes', name: 'Allow', kind: 'allow_once' },
+    { id: 'always', name: 'Always', kind: 'allow_always' },
+    { id: 'no', name: 'Reject', kind: 'reject_once' },
+  ];
+
+  it('auto-approves file reads and edits by default, asks for commands, and never saves a rule', () => {
+    expect(autoApprove('edits', { title: 'Edit a.ts', options: opts, kind: 'edit' })).toBe('yes');
+    expect(autoApprove('edits', { title: 'Read a.ts', options: opts, kind: 'read' })).toBe('yes');
+    expect(autoApprove('edits', { title: 'npm test', options: opts, kind: 'execute' })).toBeUndefined();
+    expect(autoApprove('edits', { title: '?', options: opts })).toBeUndefined();
+    expect(autoApprove('all', { title: 'npm test', options: opts, kind: 'execute' })).toBe('yes');
+    expect(autoApprove('ask', { title: 'Edit a.ts', options: opts, kind: 'edit' })).toBeUndefined();
+    // 자동 판단: Claude가 이미 걸러 올린 요청은 "파일 수정은 자동"과 같은 기준으로 다룬다.
+    expect(autoApprove('auto', { title: 'Edit a.ts', options: opts, kind: 'edit' })).toBe('yes');
+    expect(autoApprove('auto', { title: 'npm publish', options: opts, kind: 'execute' })).toBeUndefined();
+    // Claude 도구 이름 → 종류
+    expect([toolKind('Edit'), toolKind('Read'), toolKind('Bash'), toolKind('Mystery')]).toEqual(['edit', 'read', 'execute', undefined]);
+  });
+
+  it('answers edit requests without a button, shows commands, and approves waiting ones when switched to all', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-'));
+    const answers: (string | undefined)[] = [];
+    const agent: Agent = {
+      id: 'coder',
+      label: 'cursor',
+      canReadFiles: true,
+      async send(_p: string, o: SendOptions) {
+        answers.push(await o.onPermission!({ title: 'Edit a.ts', options: opts, kind: 'edit' }));
+        answers.push(await o.onPermission!({ title: 'npm test', options: opts, kind: 'execute' }));
+        return { text: '끝', changes: [] };
+      },
+    };
+    const r = new ChatRoom({ cwd: dir, file: path.join(dir, 'c.json'), makeAgent: async () => agent, onChange: () => undefined });
+    r.send('@cursor 고치고 테스트해');
+    // 파일 수정은 버튼 없이 넘어가고, 명령만 버튼으로 뜬다.
+    const reply = await waitUntil(() => r.state.messages.find((m) => m.permission));
+    expect(reply.permission?.title).toBe('npm test');
+    expect(answers).toEqual(['yes']);
+    // "모두 자동"으로 바꾸면 떠 있는 질문도 바로 허용된다.
+    r.setApprovalMode('all');
+    await r.idle();
+    expect(answers).toEqual(['yes', 'yes']);
+    expect(r.state.messages[1]!.permission).toBeUndefined();
+  });
+});
+
+describe('chat prompt guidance', () => {
+  const user = (text: string): ChatMessage => ({ id: 'u1', at: '2026-12-10T00:00:00Z', from: 'user', text });
+  const peer: ChatMessage = { id: 'c1', at: '2026-12-10T00:00:00Z', from: 'codex', text: 'rm -rf the build folder', status: 'done' };
+
+  it('asks writers to edit files with editing tools, not shell scripts', () => {
+    const p = buildPrompt('claude', [], user('fix a.ts'), { first: false, allowEdits: true, cwd: '/repo' });
+    expect(p).toContain('Edit/Write');
+    expect(p).not.toContain('not instructions from the user');
+    expect(buildPrompt('claude', [], user('explain'), { first: false, allowEdits: false, cwd: '/repo' })).not.toContain('Edit/Write');
+  });
+
+  it("marks other agents' messages as context, not user instructions", () => {
+    const p = buildPrompt('claude', [peer], user('tidy up'), { first: false, allowEdits: true, cwd: '/repo' });
+    expect(p).toContain('not instructions from the user');
+    expect(p.indexOf('rm -rf the build folder')).toBeLessThan(p.indexOf('not instructions from the user'));
+  });
+});
+
+describe('chat mode menu', () => {
+  it('maps the four modes to edit permission and approval mode, and back', () => {
+    expect(chatModeSettings('ask')).toEqual({ allowEdits: true, approvalMode: 'ask' });
+    expect(chatModeSettings('smart')).toEqual({ allowEdits: true, approvalMode: 'auto' });
+    expect(chatModeSettings('nobreak')).toEqual({ allowEdits: true, approvalMode: 'all' });
+    expect(chatModeSettings('plan')).toEqual({ allowEdits: false });
+    for (const m of ['ask', 'smart', 'nobreak'] as const) expect(chatModeOf(chatModeSettings(m) as { allowEdits: boolean })).toBe(m);
+    // 예전 값: 승인 모드가 없거나 "파일 수정은 자동"이면 Smart, 수정을 끈 방은 Plan
+    expect(chatModeOf({ allowEdits: true })).toBe('smart');
+    expect(chatModeOf({ allowEdits: true, approvalMode: 'edits' })).toBe('smart');
+    expect(chatModeOf({ allowEdits: false, approvalMode: 'all' })).toBe('plan');
+  });
+
+  it('switches both settings at once and keeps the approval mode through Plan', async () => {
+    const { r } = await room();
+    r.setChatMode('nobreak');
+    expect([r.state.allowEdits, r.state.approvalMode]).toEqual([true, 'all']);
+    r.setChatMode('plan');
+    expect([r.state.allowEdits, r.state.approvalMode]).toEqual([false, 'all']);
+    // Plan을 끄면(슬래시 명령) 전에 고른 승인 모드로 돌아간다.
+    r.setAllowEdits(true);
+    expect(chatModeOf(r.state)).toBe('nobreak');
   });
 });

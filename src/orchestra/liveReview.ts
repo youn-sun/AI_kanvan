@@ -5,7 +5,7 @@ import { AGENT_NAMES, type ChatAgentId } from '../shared/chat';
 
 export interface LiveReviewHooks {
   /** 고친 파일들의 지금 diff (새 파일은 내용 전체) */
-  diff: (files: string[]) => Promise<string>;
+  diff: (files: string[], cwd?: string) => Promise<string>;
   /** 실행 중인 세션에 피드백을 넣는다. 다음 Hook 이벤트 때 에이전트 맥락으로 들어간다 */
   deliver: (tool: ChatAgentId, sessionId: string, text: string) => Promise<void>;
   /**

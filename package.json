@@ -113,6 +113,11 @@
           },
           "additionalProperties": false
         },
+        "agentBoard.chatWorktrees": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.chatWorktrees%"
+        },
         "agentBoard.cursorAcp": {
           "type": "boolean",
           "default": true,

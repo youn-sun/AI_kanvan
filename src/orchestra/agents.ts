@@ -34,6 +34,11 @@ export interface PermissionRequest {
   title: string;
   /** kind: allow_once · allow_always · reject_once · reject_always */
   options: { id: string; name: string; kind: string }[];
+  /**
+   * 무엇을 하려는지(ACP ToolKind 기준): read · edit · delete · move · search · execute · fetch · other.
+   * 채팅의 승인 모드가 이것으로 자동 허용 여부를 정한다. 모르면 비워 둔다(항상 묻는다)
+   */
+  kind?: string;
 }
 
 export interface AgentReply {
@@ -66,6 +71,16 @@ export async function workspaceImages(cwd: string, images: readonly string[]): P
     return real === absolute && (await fs.stat(absolute).catch(() => undefined))?.isFile() ? image : undefined;
   }));
   return paths.filter((image): image is string => image !== undefined);
+}
+
+/** Claude Code 도구 이름 → 권한 요청 종류(ACP ToolKind 기준). 모르면 undefined(항상 묻는다) */
+export function toolKind(toolName: unknown): string | undefined {
+  if (typeof toolName !== 'string') return undefined;
+  if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(toolName)) return 'edit';
+  if (['Read', 'Glob', 'Grep', 'LS', 'NotebookRead'].includes(toolName)) return 'read';
+  if (toolName === 'Bash') return 'execute';
+  if (toolName === 'WebFetch' || toolName === 'WebSearch') return 'fetch';
+  return undefined;
 }
 
 /** 다시 시도해도 되는 실패(시간 초과, 일시적 네트워크·서버 오류)인지 표시한다. */
@@ -169,14 +184,18 @@ export class CliAgent implements Agent {
     const answer = async (file: string) => {
       const id = file.slice(0, -REQUEST_SUFFIX.length);
       if (!/^[a-zA-Z0-9-]{1,100}$/.test(id)) return;
-      const req = JSON.parse(await fs.readFile(path.join(dir, file), 'utf8')) as { id: string; title: string };
+      const req = JSON.parse(await fs.readFile(path.join(dir, file), 'utf8')) as { id: string; title: string; input?: { tool_name?: unknown } };
       if (req.id !== id || typeof req.title !== 'string') return;
+      const kind = toolKind(req.input?.tool_name);
       // Hook이 요청 파일을 지우면(답을 포기함: 시간 초과나 Claude 종료) 그 버튼을 바로 거두고 다음 요청으로 넘어간다.
       // ASK_WAIT_MS도 함께 건다(요청 파일 확인이 늦어도 버튼이 남지 않게).
       const gone = new AbortController();
       withdrawn.set(file, gone);
       try {
-        const optionId = await onPermission({ title: req.title, options: askOptions(tool) }, AbortSignal.any([gone.signal, AbortSignal.timeout(ASK_WAIT_MS)]));
+        const optionId = await onPermission(
+          { title: req.title, options: askOptions(tool), ...(kind ? { kind } : {}) },
+          AbortSignal.any([gone.signal, AbortSignal.timeout(ASK_WAIT_MS)]),
+        );
         // 거둔 요청이나 그사이 사라진 요청에는 답 파일을 쓰지 않는다(아무도 읽지 않아 남는다).
         if (gone.signal.aborted || !(await pathExists(path.join(dir, file)))) return;
         const tmp = path.join(dir, `.${id}.answer.tmp`);

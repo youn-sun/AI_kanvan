@@ -32,6 +32,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const cwd = job.cwd ?? process.cwd();
     send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
     send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+    if (job.fileChange) {
+      send({
+        id: `approval-${++approvalId}`,
+        method: 'item/fileChange/requestApproval',
+        params: { threadId: job.threadId ?? threadId, turnId, changes: [{ path: job.fileChange }] },
+      });
+      return;
+    }
     send({
       id: `approval-${++approvalId}`,
       method: 'item/commandExecution/requestApproval',

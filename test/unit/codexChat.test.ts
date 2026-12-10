@@ -50,6 +50,20 @@ describe('Codex chat approvals', () => {
     expect((await (await setup(saved)).turn({ command }, deny)).text).toBe('declined command');
   });
 
+  it('marks in-workspace file changes as edits and leaves paths outside the workspace unmarked', async () => {
+    const { turn } = await setup();
+    const seen: PermissionRequest[] = [];
+    const answer = async (req: PermissionRequest) => {
+      seen.push(req);
+      return 'allow_once' as const;
+    };
+    expect((await turn({ fileChange: 'src/a.ts' }, answer)).text).toBe('ran command');
+    expect(seen[0]).toMatchObject({ kind: 'edit', title: 'File change' });
+    seen.length = 0;
+    expect((await turn({ fileChange: '/etc/passwd' }, answer)).text).toBe('ran command');
+    expect(seen[0]?.kind).toBeUndefined();
+  });
+
   it('denies without running the command, and scopes approval requests to the current thread', async () => {
     const { turn, saved } = await setup();
     const denied = await turn({ command: 'npm test' }, async () => 'reject_once');

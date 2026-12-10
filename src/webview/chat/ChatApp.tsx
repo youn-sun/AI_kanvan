@@ -3,7 +3,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { AgentUsage } from '../../core/runs';
-import { AGENT_NAMES, IMAGE_MIMES, MAX_IMAGE_BYTES, chatImages, orderForPermissions, parseMentions, type ChatAgentId, type ChatAgentInfo, type ChatMessage, type ChatState, type ChatToWebview } from '../../shared/chat';
+import { AGENT_NAMES, IMAGE_MIMES, MAX_IMAGE_BYTES, CHAT_MODES, chatImages, chatModeOf, orderForPermissions, parseMentions, type ChatAgentId, type ChatMode, type ChatAgentInfo, type ChatMessage, type ChatState, type ChatToWebview } from '../../shared/chat';
 import { translate, type Locale, type MessageKey } from '../../shared/i18n';
 import { api, send } from './api';
 import { Markdown } from './Markdown';
@@ -24,6 +24,14 @@ const PERMISSION_KIND_LABELS: Record<string, MessageKey> = {
   allow_always: 'chat.permAlways',
   reject_once: 'chat.permDeny',
   reject_always: 'chat.permDenyAlways',
+};
+
+const MODE_LABELS: Record<ChatMode, MessageKey> = { ask: 'chat.modeAsk', smart: 'chat.modeSmart', nobreak: 'chat.modeNoBreak', plan: 'chat.modePlan' };
+const MODE_HINTS: Record<ChatMode, MessageKey> = {
+  ask: 'chat.modeAskHint',
+  smart: 'chat.modeSmartHint',
+  nobreak: 'chat.modeNoBreakHint',
+  plan: 'chat.modePlanHint',
 };
 
 const AGENTS: ChatAgentId[] = ['claude', 'codex', 'cursor'];
@@ -344,6 +352,24 @@ function Message({
         </div>
       )}
       {m.permission && <PermissionCard reply={m.id} permission={m.permission} t={t} onAnswer={onAnswer} />}
+      {m.worktreeApply && (
+        <div className="permission" role="group" aria-label={t('chat.worktreeConflict')}>
+          <div className="permission-head">
+            <span>{t('chat.worktreeConflict')}</span>
+          </div>
+          <div className="permission-body">
+            <pre className="permission-command">{m.worktreeApply.conflicts.join('\n')}</pre>
+          </div>
+          <div className="permission-actions">
+            <button className="btn btn-primary" onClick={() => send({ type: 'resolveWorktree', id: m.id, action: 'apply' })}>
+              {t('chat.worktreeOverwrite')}
+            </button>
+            <button className="btn" onClick={() => send({ type: 'resolveWorktree', id: m.id, action: 'discard' })}>
+              {t('chat.worktreeDiscard')}
+            </button>
+          </div>
+        </div>
+      )}
       {m.text && (
         <div className={active ? 'draft' : undefined}>
           <Markdown text={m.text} onFile={(p) => send({ type: 'openFile', path: p })} />
@@ -570,6 +596,7 @@ export function ChatApp() {
   }, [state, returnTo]);
 
   const selected = state?.selected ?? 'claude';
+  const mode: ChatMode = state ? chatModeOf(state) : 'smart';
   const mentioned = useMemo(() => parseMentions(draft), [draft]);
   const draftImages = useMemo(() => chatImages(draft), [draft]);
   const targets = mentioned.length ? mentioned : [selected];
@@ -698,9 +725,16 @@ export function ChatApp() {
           ))}
         </span>
         <span className="spacer" />
-        <label className="toggle" title={t('chat.allowEditsHint')}>
-          <input type="checkbox" checked={state?.allowEdits ?? true} onChange={(e) => send({ type: 'allowEdits', on: e.target.checked })} />
-          {t('chat.allowEdits')}
+        {/* 모드: 파일 수정 허용과 승인 범위를 함께 정한다 (Claude Code의 권한 모드에 맞춘 이름) */}
+        <label className="toggle" title={t(MODE_HINTS[mode])}>
+          {t('chat.mode')}
+          <select value={mode} onChange={(e) => send({ type: 'chatMode', mode: e.target.value as ChatMode })} aria-label={t('chat.mode')}>
+            {CHAT_MODES.map((m) => (
+              <option key={m} value={m} title={t(MODE_HINTS[m])}>
+                {t(MODE_LABELS[m])}
+              </option>
+            ))}
+          </select>
         </label>
         <label className="toggle" title={t('chat.parallelHint')}>
           <input type="checkbox" checked={state?.parallel ?? true} onChange={(e) => send({ type: 'parallel', on: e.target.checked })} />
@@ -907,7 +941,7 @@ export function ChatApp() {
               🖼 {t('chat.image')}
             </button>
             {mentioned.length > 0 && <span className="muted hint">{t('chat.mentionHint')}</span>}
-            {state && !state.allowEdits && <span className="badge">{t('chat.readOnly')}</span>}
+            {state && !state.allowEdits && <span className="badge">{t('chat.modePlan')}</span>}
             <span className="spacer" />
             <span className="muted hint">{t('chat.enterHint')}</span>
             <button className="send" disabled={!draft.trim()} onClick={submit}>
