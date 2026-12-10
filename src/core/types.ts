@@ -9,7 +9,10 @@ export type KanbanStatus = (typeof KANBAN_STATUSES)[number];
 export const RUN_STATUSES = [
   'waiting',
   'running',
+  /** 승인·입력을 기다린다 (PermissionRequest 등) */
   'input_required',
+  /** 응답을 마치고 다음 요청을 기다린다 (Stop). 사용자가 아직 안 봤으면 "완료", 봤으면 "쉬는 중"으로 보인다 */
+  'idle',
   'stopping',
   'stopped',
   'ended',

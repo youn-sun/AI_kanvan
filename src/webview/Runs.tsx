@@ -1,17 +1,18 @@
 import { useEffect, useState } from 'react';
-import { ROLES, type Card, type Role } from '../core/types';
+import { ROLES, type Card, type Role, type ToolId } from '../core/types';
 import type { BoardState, CardView, RunView } from '../shared/protocol';
 import { onMessage, send, useT } from './vscode';
 
 // 입력을 기다리는 회차는 중단할 수도, 재개해서 이어 갈 수도 있다.
 const BUSY = new Set(['running', 'stopping']);
-const STOPPABLE = new Set(['running', 'stopping', 'input_required']);
+const STOPPABLE = new Set(['running', 'stopping', 'input_required', 'idle']);
 
 /** C-4, E-1: 실행 회차 목록과 상세 (요약 → 변경 사항 → 검증·리뷰 결과 → 세션 원문). */
 export function Runs({ view, card, state }: { view: CardView; card: Card; state: BoardState }) {
   const t = useT();
   const [runs, setRuns] = useState<RunView[]>([]);
   const [sessions, setSessions] = useState<Partial<Record<Role, string>>>({});
+  const [sessionTools, setSessionTools] = useState<Partial<Record<Role, ToolId>>>({});
   const [selected, setSelected] = useState<string>();
 
   useEffect(() => {
@@ -19,6 +20,7 @@ export function Runs({ view, card, state }: { view: CardView; card: Card; state:
       if (msg.type !== 'runs' || msg.dir !== view.dir) return;
       setRuns(msg.runs);
       setSessions(msg.sessions);
+      setSessionTools(msg.sessionTools ?? {});
     });
     send({ type: 'loadRuns', dir: view.dir });
     return off;
@@ -35,6 +37,9 @@ export function Runs({ view, card, state }: { view: CardView; card: Card; state:
         const status = view.runStatus[role];
         const active = status !== undefined && BUSY.has(status);
         const stoppable = status !== undefined && STOPPABLE.has(status);
+        // 터미널 버튼은 역할의 도구가 아니라 연결된 세션의 도구를 기준으로 한다(역할을 바꿔도 기존 세션은 열 수 있게).
+        const boundTool = sessionTools[role];
+        const boundInstalled = !!boundTool && !!state.tools.find((x) => x.id === boundTool)?.installed;
         const can = (cap: string) => !!tool?.installed && !!tool.capabilities[cap];
         const why = (cap: string) =>
           !agent
@@ -77,6 +82,13 @@ export function Runs({ view, card, state }: { view: CardView; card: Card; state:
                 onClick={() => send({ type: 'pickSession', dir: view.dir, role })}
               >
                 {t('runs.pickSession')}
+              </button>
+              <button
+                disabled={!boundTool || !boundInstalled || active}
+                title={boundTool && !boundInstalled ? t('runs.notInstalled', { tool: t(`tool.${boundTool}`) }) : t('runs.openTerminalHint')}
+                onClick={() => send({ type: 'openRoleTerminal', dir: view.dir, role })}
+              >
+                {t('runs.openTerminal')}
               </button>
               {role === 'reviewer' && (
                 <button disabled={!can('run') || active} title={why('run')} onClick={() => send({ type: 'requestReview', dir: view.dir })}>

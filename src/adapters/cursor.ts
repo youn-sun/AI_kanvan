@@ -1,7 +1,7 @@
 // Cursor CLI 어댑터. `agent -p --output-format stream-json`과 `.cursor/hooks.json` Hook을 다룬다.
 // 읽기 전용 모드와 세션 목록 저장 위치는 문서로 보장되지 않아 지원하지 않는 것으로 선언한다.
 
-import { obj, parseJsonLine, splitVerification, str, type Adapter } from './types';
+import { obj, parseJsonLine, splitVerification, str, totalTokens, type Adapter } from './types';
 
 export const cursorAdapter: Adapter = {
   id: 'cursor',
@@ -11,7 +11,8 @@ export const cursorAdapter: Adapter = {
   buildLaunch(opts) {
     const args = ['-p', '--output-format', 'stream-json', '--workspace', opts.cwd, '--trust'];
     if (opts.resumeSessionId) args.push('--resume', opts.resumeSessionId);
-    if (opts.readOnly) args.push('--mode', 'plan');
+    // 읽기 전용은 plan 모드. 질의응답만 필요하면 options.mode = 'ask'
+    if (opts.readOnly) args.push('--mode', opts.options?.mode === 'ask' ? 'ask' : 'plan');
     if (opts.options?.model) args.push('--model', opts.options.model);
     if (opts.options?.force === 'true') args.push('--force');
     args.push(opts.prompt);
@@ -31,7 +32,10 @@ export const cursorAdapter: Adapter = {
     }
     if (e.type === 'result') {
       if (e.is_error) return [{ type: 'run.failed', sessionId, payload: { error: str(e.result) ?? 'error' } }];
-      return [{ type: 'response.completed', sessionId, payload: splitVerification(str(e.result)) }];
+      const usage = obj(e.usage);
+      const turnTokens = totalTokens(usage.inputTokens, usage.cacheReadTokens, usage.cacheWriteTokens, usage.outputTokens);
+      const payload = splitVerification(str(e.result));
+      return [{ type: 'response.completed', sessionId, payload: { ...payload, ...(turnTokens !== undefined ? { usage: { turnTokens } } : {}) } }];
     }
     return [];
   },

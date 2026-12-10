@@ -68,6 +68,7 @@ export function RunIcon({ status, label }: { status: RunStatus; label?: string }
           <path d="M6.8 13h2.4" />
         </>
       )}
+      {status === 'idle' && <path d="M4.5 8.5l2.2 2.2 4.8-5" />}
       {status === 'stopping' && <path d="M6 4.5v7M10 4.5v7" />}
       {status === 'stopped' && <rect x="4.5" y="4.5" width="7" height="7" rx="1" />}
       {status === 'ended' && <path d="M3.8 8.4l2.7 2.7 5.7-6" />}

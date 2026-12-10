@@ -1,0 +1,460 @@
+/* AI 채팅. VS Code 테마 변수를 따라 라이트·다크·고대비에 맞춘다. */
+:root {
+  --border: var(--vscode-panel-border, var(--vscode-contrastBorder, rgba(128, 128, 128, 0.35)));
+  --muted: var(--vscode-descriptionForeground);
+  --surface: var(--vscode-editorWidget-background, var(--vscode-sideBar-background, rgba(128, 128, 128, 0.12)));
+  --input-bg: var(--vscode-input-background);
+  --focus: var(--vscode-focusBorder);
+  --error: var(--vscode-errorForeground, #f14c4c);
+  --radius: 8px;
+  /* 에이전트 색. 각 도구의 상징색을 테마 대비에 맞춰 조금 밝게/어둡게 */
+  --a-claude: #d97757;
+  --a-codex: #3fb68b;
+  --a-cursor: #7aa7e8;
+  --a-all: var(--vscode-textLink-foreground);
+}
+body.vscode-light {
+  --a-claude: #b5532f;
+  --a-codex: #0e7d57;
+  --a-cursor: #2f6fc4;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; padding: 0; }
+body {
+  color: var(--vscode-foreground);
+  background: var(--vscode-editor-background);
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size, 13px);
+}
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+button:disabled { cursor: default; opacity: 0.45; }
+:focus-visible { outline: 1px solid var(--focus); outline-offset: 1px; }
+
+.agent-claude { --agent: var(--a-claude); }
+.agent-codex { --agent: var(--a-codex); }
+.agent-cursor { --agent: var(--a-cursor); }
+.agent-all { --agent: var(--a-all); }
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--agent, var(--muted));
+  flex: none;
+}
+
+.chat { display: flex; flex-direction: column; height: 100%; }
+
+/* 헤더 */
+.chat-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.chat-header .title { font-weight: 600; font-size: 14px; }
+.presence { display: flex; gap: 10px; }
+.presence-item { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
+.presence-item.is-running { color: var(--vscode-foreground); }
+.presence-item.is-running .dot { animation: pulse 1.2s ease-in-out infinite; }
+.presence-item.is-missing { opacity: 0.45; text-decoration: line-through; }
+.spacer { flex: 1; }
+.toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
+button.secondary {
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, inherit);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground, var(--surface)); }
+
+/* 메시지 목록 */
+.messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+.msg { max-width: 920px; width: 100%; margin: 0 auto; }
+/* 메시지마다 감싸는 칸. 원래 자리로 스크롤할 때 기준이 된다 */
+.msg-slot { display: flex; flex-direction: column; }
+/* 승인을 기다리는 답: 맨 아래에 띄우고 눈에 띄게 둔다 */
+.msg-pinned { border-top: 1px dashed var(--border); padding-top: 10px; }
+.pinned-note { max-width: 920px; width: 100%; margin: 0 auto 4px; font-size: 11px; color: var(--muted); }
+.msg-head { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 4px; }
+.msg-head .who { font-weight: 600; }
+.msg-head .time, .msg-head .model, .msg-head .usage { color: var(--muted); }
+.msg-agent .msg-head { flex-wrap: wrap; }
+.msg-head .usage { font-size: 11px; }
+.msg-head .model {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+.msg-user .to { color: var(--muted); display: inline-flex; gap: 4px; align-items: center; }
+.chip {
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 11px;
+  color: var(--agent);
+  border: 1px solid color-mix(in srgb, var(--agent) 55%, transparent);
+}
+.bubble {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.msg-agent {
+  border-left: 3px solid var(--agent);
+  padding-left: 12px;
+}
+.msg-agent .who { color: var(--agent); }
+.msg-agent.status-error { border-left-color: var(--error); }
+.msg-agent.status-stopped { opacity: 0.75; }
+.badge {
+  font-size: 11px;
+  border-radius: 4px;
+  padding: 0 5px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+}
+.badge-error { background: var(--error); color: var(--vscode-editor-background); }
+button.link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--vscode-textLink-foreground);
+  font-size: 12px;
+}
+.stop { margin-left: auto; }
+/* 메시지 동작(복사·다시 보내기)은 마우스를 올렸을 때만 또렷하게 */
+.msg-head .actions { margin-left: auto; display: inline-flex; gap: 8px; opacity: 0; transition: opacity 0.15s; }
+.msg:hover .msg-head .actions, .msg-head .actions:focus-within { opacity: 1; }
+button.link.attach { font-size: 12px; }
+/* 첨부 이미지: 입력창 위 미리보기와 메시지 안 썸네일 */
+.draft-images { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 12px 6px; }
+.draft-image { position: relative; display: inline-flex; }
+.draft-image img, .thumb img {
+  height: 64px;
+  max-width: 160px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  display: block;
+}
+.draft-image .remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  line-height: 16px;
+  border-radius: 50%;
+  background: var(--vscode-editorWidget-background, var(--surface));
+  border: 1px solid var(--border);
+  text-align: center;
+  padding: 0;
+}
+.thumbs { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+button.thumb { padding: 0; border: none; background: none; cursor: zoom-in; }
+.thumb img { height: 96px; max-width: 240px; }
+.badge-live { background: color-mix(in srgb, var(--agent, var(--focus)) 22%, transparent); }
+.msg.msg-agent:has(.badge-live) { border-left: 2px dashed var(--agent, var(--border)); padding-left: 8px; }
+select.reviewer {
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--vscode-dropdown-border, var(--border));
+  background: var(--vscode-dropdown-background, var(--vscode-input-background));
+  color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
+  font: inherit;
+  font-size: 12px;
+}
+.working { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; margin: 4px 0; font-family: var(--vscode-editor-font-family); }
+.spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--agent);
+  border-right-color: transparent;
+  animation: spin 0.8s linear infinite;
+  flex: none;
+}
+.draft { opacity: 0.8; }
+pre.error {
+  color: var(--error);
+  white-space: pre-wrap;
+  font-size: 12px;
+  margin: 4px 0;
+  font-family: var(--vscode-editor-font-family);
+}
+.changes { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; font-size: 12px; }
+.changes .label { color: var(--muted); }
+.change-file { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+button.file {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-family: var(--vscode-editor-font-family);
+  font-size: 12px;
+}
+button.file:hover { border-color: var(--agent); }
+
+/* 빈 화면 */
+.empty { max-width: 560px; margin: auto; text-align: center; color: var(--muted); display: flex; flex-direction: column; gap: 8px; align-items: center; }
+.empty-title { font-size: 16px; font-weight: 600; color: var(--vscode-foreground); }
+.empty p { margin: 0 0 8px; line-height: 1.5; }
+button.example {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 12px;
+  width: 100%;
+  text-align: left;
+}
+button.example:hover { border-color: var(--focus); }
+
+.thumbs, .draft-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.thumb, .draft-image {
+  position: relative;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  overflow: hidden;
+  line-height: 0;
+}
+.thumb img, .draft-image img { display: block; max-width: 180px; max-height: 140px; object-fit: contain; }
+.draft-image .remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  line-height: 1.2;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--surface);
+}
+.mention { color: var(--agent); font-weight: 600; }
+.muted { color: var(--muted); }
+
+/* Markdown */
+.md { line-height: 1.55; word-break: break-word; }
+.md p { margin: 0 0 8px; }
+.md ul, .md ol { margin: 0 0 8px; padding-left: 22px; }
+.md blockquote { margin: 0 0 8px; padding-left: 10px; border-left: 2px solid var(--border); color: var(--muted); }
+.md-h { font-weight: 600; margin: 10px 0 6px; }
+.md-h1, .md-h2 { font-size: 15px; }
+.md code {
+  font-family: var(--vscode-editor-font-family);
+  font-size: 0.92em;
+  background: var(--vscode-textCodeBlock-background, var(--surface));
+  border-radius: 3px;
+  padding: 0 4px;
+}
+.md code.md-path { cursor: pointer; color: var(--vscode-textLink-foreground); }
+.md code.md-path:hover { text-decoration: underline; }
+.md-code {
+  background: var(--vscode-textCodeBlock-background, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  margin: 0 0 8px;
+}
+.md-code code { background: none; padding: 0; }
+.md-link { color: var(--vscode-textLink-foreground); }
+
+/* 입력창 */
+.composer { position: relative; padding: 10px 16px 14px; border-top: 1px solid var(--border); }
+.input-box {
+  max-width: 920px;
+  margin: 0 auto;
+  border: 1px solid var(--vscode-input-border, var(--border));
+  border-radius: var(--radius);
+  background: var(--input-bg);
+}
+.input-box:focus-within { border-color: var(--focus); }
+.input-box textarea {
+  width: 100%;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--vscode-input-foreground);
+  font: inherit;
+  padding: 10px 12px 4px;
+  min-height: 56px;
+  max-height: 40vh;
+}
+.composer-bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px; flex-wrap: wrap; font-size: 12px; }
+.picker { display: inline-flex; gap: 4px; }
+.picker { flex-wrap: wrap; }
+.pick-wrap { position: relative; display: inline-flex; }
+/* 오른쪽 칩의 목록은 오른쪽 끝에 맞춰 화면 밖으로 넘치지 않게 한다. */
+.pick-wrap:last-child .model-menu { left: auto; right: 0; }
+.pick-model {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+  padding-left: 5px;
+  border-left: 1px solid var(--border);
+}
+.pick .caret { font-size: 9px; color: var(--muted); }
+/* 칩을 누르면 위로 펼쳐지는 모델 목록 */
+.model-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 10;
+  min-width: min(240px, 90vw);
+  max-width: min(360px, 90vw);
+  overflow-x: hidden;
+  max-height: 50vh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
+  border: 1px solid var(--agent, var(--vscode-editorWidget-border, var(--border)));
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+}
+.model-menu li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.model-menu li:hover { background: var(--vscode-list-hoverBackground); }
+.model-menu li.active { background: color-mix(in srgb, var(--agent) 18%, transparent); }
+.model-menu li.disabled { cursor: default; }
+.model-menu li.terminal.disabled { opacity: 0.5; }
+.model-menu li.terminal.disabled:hover { background: none; }
+.model-menu li.custom { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 6px; }
+.model-menu .check { width: 12px; flex: none; color: var(--agent); }
+.model-menu li > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; }
+.model-menu .model-id { font-size: 11px; margin-left: auto; padding-left: 12px; overflow: hidden; text-overflow: ellipsis; }
+button.pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border);
+  background: transparent;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+button.pick.is-selected { color: var(--vscode-foreground); border-color: var(--agent); }
+button.pick.is-target {
+  color: var(--vscode-foreground);
+  background: color-mix(in srgb, var(--agent) 18%, transparent);
+  border-color: var(--agent);
+}
+.hint { font-size: 11px; }
+button.send {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border: none;
+  border-radius: 4px;
+  padding: 4px 14px;
+}
+button.send:hover:not(:disabled) { background: var(--vscode-button-hoverBackground); }
+
+.suggest {
+  position: absolute;
+  bottom: calc(100% - 6px);
+  left: 24px;
+  min-width: 280px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--vscode-editorSuggestWidget-background, var(--vscode-editorWidget-background, var(--vscode-editor-background, #252526)));
+  border: 1px solid var(--vscode-editorSuggestWidget-border, var(--border));
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  z-index: 10;
+}
+.suggest li { display: flex; gap: 10px; align-items: center; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
+.suggest .cmd { font-family: var(--vscode-editor-font-family); font-weight: 600; }
+.suggest li.active, .suggest li:hover { background: var(--vscode-list-activeSelectionBackground, var(--surface)); color: var(--vscode-list-activeSelectionForeground, inherit); }
+
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes pulse { 50% { opacity: 0.3; } }
+@media (prefers-reduced-motion: reduce) {
+  .spinner, .presence-item.is-running .dot { animation: none; }
+}
+
+/* 화면을 그리지 못했을 때 */
+.crash { padding: 16px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.crash pre { white-space: pre-wrap; font-size: 12px; color: var(--error); margin: 0; }
+
+/* 실행 권한 요청 카드 */
+.permission {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--vscode-editorWarning-foreground, #cca700);
+  border-radius: 6px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 720px;
+}
+.permission-head { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--vscode-editorWarning-foreground, #cca700); }
+.permission-icon { width: 14px; height: 14px; flex: none; }
+.permission-body { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.permission-tool {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  line-height: 18px;
+  margin-top: 3px;
+  background: var(--vscode-badge-background, rgba(128, 128, 128, 0.25));
+  color: var(--vscode-badge-foreground, inherit);
+}
+.permission-command {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.12));
+  font-family: var(--vscode-editor-font-family);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow: auto;
+}
+.permission-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn {
+  padding: 4px 12px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  line-height: 18px;
+}
+.btn-primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.btn-primary:hover { background: var(--vscode-button-hoverBackground); }
+.btn-secondary { background: var(--vscode-button-secondaryBackground, rgba(128, 128, 128, 0.2)); color: var(--vscode-button-secondaryForeground, inherit); }
+.btn-secondary:hover { background: var(--vscode-button-secondaryHoverBackground, rgba(128, 128, 128, 0.3)); }
+.btn-danger { background: transparent; border-color: var(--border); color: var(--vscode-foreground); }
+.btn-danger:hover { border-color: var(--error); color: var(--error); }

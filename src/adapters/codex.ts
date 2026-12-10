@@ -3,7 +3,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { obj, parseJsonLine, splitVerification, str, type Adapter, type SessionInfo } from './types';
+import { obj, parseJsonLine, splitVerification, str, totalTokens, type Adapter, type SessionInfo } from './types';
 
 const SESSION_SCAN_LIMIT = 400;
 
@@ -62,16 +62,20 @@ export const codexAdapter: Adapter = {
 
   buildLaunch(opts) {
     const sandbox = opts.readOnly ? 'read-only' : (opts.options?.sandbox ?? 'workspace-write');
+    // 채팅에서 권한을 물을 수 있을 때만 승인 정책을 켠다(PermissionRequest Hook이 받는다). 값은 정해진 것만 받는다.
+    const approval = ['on-request', 'untrusted', 'on-failure'].includes(opts.options?.approval ?? '') ? ['-c', `approval_policy="${opts.options!.approval}"`] : [];
     if (opts.resumeSessionId) {
       // resume 하위 명령은 -s/-C를 받지 않아 설정 값으로 넘긴다.
-      const args = ['exec', 'resume', opts.resumeSessionId, '--json', '-c', `sandbox_mode="${sandbox}"`];
+      const args = ['exec', 'resume', opts.resumeSessionId, '--json', '-c', `sandbox_mode="${sandbox}"`, ...approval];
       if (opts.options?.model) args.push('-m', opts.options.model);
+      for (const image of opts.images ?? []) args.push('--image', image);
       args.push(opts.prompt);
       return { args };
     }
-    const args = ['exec', '--json', '-C', opts.cwd, '-s', sandbox];
+    const args = ['exec', '--json', '-C', opts.cwd, '-s', sandbox, ...approval];
     if (!opts.readOnly) for (const dir of opts.addDirs) args.push('--add-dir', dir);
     if (opts.options?.model) args.push('-m', opts.options.model);
+    for (const image of opts.images ?? []) args.push('--image', image);
     args.push(opts.prompt);
     return { args };
   },
@@ -82,6 +86,12 @@ export const codexAdapter: Adapter = {
     switch (e.type) {
       case 'thread.started':
         return [{ type: 'run.started', sessionId: str(e.thread_id) }];
+      case 'turn.completed': {
+        const usage = obj(e.usage);
+        // exec의 usage는 세션 누계다. 캐시·추론 토큰은 이미 입력·출력에 포함된다.
+        const sessionTokens = totalTokens(usage.input_tokens, usage.output_tokens);
+        return sessionTokens === undefined ? [] : [{ type: 'response.completed', payload: { usage: { sessionTokens } } }];
+      }
       case 'item.completed': {
         const item = obj(e.item);
         if (item.type === 'file_change') {

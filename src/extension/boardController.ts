@@ -306,6 +306,9 @@ export class BoardController implements BoardAccess, vscode.Disposable {
         return this.reload();
       case 'openInBrowser':
         return this.openInBrowser();
+      case 'openChat':
+        await vscode.commands.executeCommand('agentBoard.openChat');
+        return;
       case 'createCard':
         await this.createCard(msg.title);
         return this.reload();

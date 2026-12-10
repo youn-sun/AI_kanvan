@@ -4,6 +4,7 @@
 import * as path from 'node:path';
 import type { ToolId } from '../core/types';
 import { readTextIfExists, toJson, writeFileAtomic } from '../storage/fsutil';
+import { PERMISSION_HOOK_TIMEOUT_SEC } from './permissionAsk';
 
 export const HOOK_MARKER = 'AGENT_BOARD_HOOK=1';
 
@@ -57,14 +58,30 @@ async function readJson(file: string): Promise<Json> {
 
 const isOurs = (h: unknown) => typeof (h as Json)?.command === 'string' && ((h as Json).command as string).includes(HOOK_MARKER);
 
+/** 종료 시점 훅은 Codex가 3초로 줄이고 경고를 낸다. 우리 훅은 파일 하나만 쓰므로 처음부터 3초로 둔다. */
+const SHORT_TIMEOUT_EVENTS = new Set(['SessionEnd', 'Interrupt']);
+
+/** 권한 요청은 채팅에서 사람의 답을 기다리므로 길게 둔다(보드가 띄운 실행에서만 기다린다, permissionAsk). */
+function hookTimeout(event: string): number {
+  if (event === 'PermissionRequest') return PERMISSION_HOOK_TIMEOUT_SEC;
+  return SHORT_TIMEOUT_EVENTS.has(event) ? 3 : 10;
+}
+
 /** Claude Code·Codex 형식: {"hooks": {"<Event>": [{"matcher", "hooks": [{"type": "command", "command"}]}]}} */
 export function mergeMatcherHooks(config: Json, events: [string, string?][], command: string): Json {
   const hooks: Json = { ...((config.hooks as Json | undefined) ?? {}) };
   for (const [event, matcher] of events) {
-    const groups = (Array.isArray(hooks[event]) ? (hooks[event] as Json[]) : [])
-      .map((g) => ({ ...g, hooks: (Array.isArray(g.hooks) ? g.hooks : []).filter((h) => !isOurs(h)) }))
-      .filter((g) => g.hooks.length > 0);
-    groups.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command, timeout: 10 }] });
+    // 배열이 아닌 값은 사용자가 쓴 다른 형식일 수 있으니 건드리지 않는다(그 이벤트에는 설치하지 않는다).
+    if (hooks[event] !== undefined && !Array.isArray(hooks[event])) continue;
+    const groups = ((hooks[event] as Json[] | undefined) ?? [])
+      .map((g) => {
+        // 묶음(hooks 배열)이 아닌 항목은 우리 것만 빼고 그대로 둔다.
+        if (!Array.isArray(g.hooks)) return isOurs(g) ? undefined : g;
+        const inner = (g.hooks as unknown[]).filter((h) => !isOurs(h));
+        return inner.length ? { ...g, hooks: inner } : undefined;
+      })
+      .filter((g): g is Json => !!g);
+    groups.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command, timeout: hookTimeout(event) }] });
     hooks[event] = groups;
   }
   return { ...config, hooks };
@@ -74,12 +91,17 @@ export function mergeMatcherHooks(config: Json, events: [string, string?][], com
 export function mergeCursorHooks(config: Json, command: string): Json {
   const hooks: Json = { ...((config.hooks as Json | undefined) ?? {}) };
   for (const event of CURSOR_EVENTS) {
-    const entries = (Array.isArray(hooks[event]) ? (hooks[event] as Json[]) : []).filter((h) => !isOurs(h));
+    if (hooks[event] !== undefined && !Array.isArray(hooks[event])) continue;
+    const entries = ((hooks[event] as Json[] | undefined) ?? []).filter((h) => !isOurs(h));
     hooks[event] = [...entries, { command }];
   }
   return { version: 1, ...config, hooks };
 }
 
+/**
+ * 훅을 설치한다. 설정 파일 내용이 바뀔 때만 다시 쓴다(매번 쓰면 도구가 설정 변경으로 보고 다시 읽거나,
+ * Git 변경으로 잡히고, 사용자가 손댄 서식이 흔들린다).
+ */
 export async function installHooks(dir: string, tool: ToolId, command: string): Promise<string> {
   const file = path.join(dir, HOOK_FILES[tool]);
   const config = await readJson(file);
@@ -87,6 +109,62 @@ export async function installHooks(dir: string, tool: ToolId, command: string): 
     tool === 'cursor'
       ? mergeCursorHooks(config, command)
       : mergeMatcherHooks(config, tool === 'claude' ? CLAUDE_EVENTS : CODEX_EVENTS, command);
-  await writeFileAtomic(file, toJson(next));
+  await writeIfChanged(file, config, next);
   return file;
+}
+
+/** 우리 훅만 지운다. 다른 훅과 설정은 남긴다. 지울 것이 있었으면 true. */
+export function removeOurHooks(config: Json): { next: Json; removed: boolean } {
+  const hooks = config.hooks as Json | undefined;
+  if (!hooks || typeof hooks !== 'object') return { next: config, removed: false };
+  let removed = false;
+  const nextHooks: Json = {};
+  for (const [event, list] of Object.entries(hooks)) {
+    if (!Array.isArray(list)) {
+      nextHooks[event] = list;
+      continue;
+    }
+    const kept = (list as Json[])
+      .map((entry) => {
+        // Claude·Codex: 그룹 안의 hooks 배열 / Cursor: 항목 자체가 command
+        if (Array.isArray(entry.hooks)) {
+          const inner = (entry.hooks as unknown[]).filter((h) => !isOurs(h));
+          if (inner.length !== entry.hooks.length) removed = true;
+          return inner.length ? { ...entry, hooks: inner } : undefined;
+        }
+        if (isOurs(entry)) {
+          removed = true;
+          return undefined;
+        }
+        return entry;
+      })
+      .filter((e): e is Json => !!e);
+    if (kept.length) nextHooks[event] = kept;
+  }
+  return { next: { ...config, hooks: nextHooks }, removed };
+}
+
+/** 훅 끄기: 이 도구의 설정 파일에서 우리 훅을 뺀다. 바뀐 것이 있으면 파일 경로를 돌려준다. */
+export async function uninstallHooks(dir: string, tool: ToolId): Promise<string | undefined> {
+  const file = path.join(dir, HOOK_FILES[tool]);
+  const config = await readJson(file);
+  const { next, removed } = removeOurHooks(config);
+  if (!removed) return undefined;
+  await writeIfChanged(file, config, next);
+  return file;
+}
+
+async function writeIfChanged(file: string, before: Json, next: Json): Promise<void> {
+  if (toJson(before) === toJson(next) && (await readTextIfExists(file)) !== undefined) return;
+  await writeFileAtomic(file, toJson(next));
+}
+
+/** 이 Hook 파일(Claude·Codex 형식)에 보드의 PermissionRequest Hook이 있는지. 읽지 못하면 false */
+export async function hasBoardPermissionHook(file: string): Promise<boolean> {
+  try {
+    const entries = ((await readJson(file)).hooks as Json | undefined)?.PermissionRequest;
+    return Array.isArray(entries) && entries.some((e) => Array.isArray((e as Json)?.hooks) && ((e as Json).hooks as unknown[]).some(isOurs));
+  } catch {
+    return false;
+  }
 }

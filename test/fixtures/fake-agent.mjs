@@ -35,8 +35,8 @@ emit({ type: 'system', subtype: 'init', session_id: session });
 if (mode === 'hang') {
   setInterval(() => {}, 1000);
 } else if (mode === 'slowstop') {
-  // 중단 신호를 받고 3초 뒤에야 끝난다 (중단 시간 초과 후 실제 종료).
-  const later = () => setTimeout(() => process.exit(130), 3000);
+  // 중단 신호를 받고 한참 뒤에야 끝난다 (중단 시간 초과 후 실제 종료). 테스트가 FAKE_SLOWSTOP_MS로 줄인다.
+  const later = () => setTimeout(() => process.exit(130), Number(process.env.FAKE_SLOWSTOP_MS ?? 3000));
   process.once('SIGINT', later);
   process.on('SIGTERM', () => undefined);
   setInterval(() => {}, 1000);
