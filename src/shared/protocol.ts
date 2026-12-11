@@ -153,6 +153,7 @@ export type ToExtension =
   | { type: 'ready' }
   | { type: 'init' }
   | { type: 'openInBrowser' }
+  | { type: 'openChat' }
   | { type: 'createCard'; title: string }
   | { type: 'updateCard'; id: string; patch: CardPatch }
   | { type: 'moveCard'; id: string; to: KanbanStatus; beforeId?: string; afterId?: string }
@@ -171,6 +172,8 @@ export type ToExtension =
   | { type: 'setSharedDocCategory'; id: string; category: DocCategory }
   | { type: 'setSharedDocTags'; id: string; tags: string[] }
   | { type: 'openSession'; dir: string; tool: ToolId; sessionId: string }
+  /** 그 역할에 연결된 세션을 도구 화면을 건너뛰고 터미널의 CLI로 이어 연다 */
+  | { type: 'openRoleTerminal'; dir: string; role: Role }
   | { type: 'relinkSharedDoc'; id: string }
   | { type: 'removeSharedDoc'; id: string }
   | { type: 'createDocTask'; id: string }
@@ -292,7 +295,8 @@ export type ToWebview =
   | { type: 'docSaved'; dir: string; doc: TaskDoc; content: string }
   | { type: 'docConflict'; dir: string; doc: TaskDoc; fileContent: string | undefined }
   | { type: 'checklist'; dir: string; items: ChecklistItem[] }
-  | { type: 'runs'; dir: string; runs: RunView[]; sessions: Partial<Record<Role, string>> }
+  /** sessionTools: 역할에 연결된 세션의 도구(역할에 지정된 도구와 다를 수 있다) */
+  | { type: 'runs'; dir: string; runs: RunView[]; sessions: Partial<Record<Role, string>>; sessionTools?: Partial<Record<Role, ToolId>> }
   | { type: 'showSettings' }
   | { type: 'canvas'; payload: CanvasPayload }
   /** 바로 고치는 사이 파일이 다른 곳에서 바뀌었다 */

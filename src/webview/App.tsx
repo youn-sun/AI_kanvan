@@ -27,7 +27,9 @@ export function App() {
   const [state, setState] = useState<BoardState>();
   const [viewState, setViewState] = useState<ViewState>(() => loadViewState<ViewState>({ view: 'board', filter: {} }));
 
-  useEffect(() => saveViewState(viewState), [viewState]);
+  useEffect(() => {
+    saveViewState(viewState);
+  }, [viewState]);
 
   useEffect(() => {
     const off = onMessage((msg) => {
@@ -86,6 +88,7 @@ function BoardHeader({ onSettings, onRules }: { onSettings: () => void; onRules:
       <h1>Agent Board</h1>
       <span className="spacer" />
       <button onClick={onRules}>{t('rules.title')}</button>
+      {location.protocol.startsWith('vscode') && <button onClick={() => send({ type: 'openChat' })}>{t('chat.title')}</button>}
       {location.protocol.startsWith('vscode') && (
         <button onClick={() => send({ type: 'openInBrowser' })}>{t('board.openInBrowser')}</button>
       )}

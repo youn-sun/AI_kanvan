@@ -23,6 +23,8 @@ export interface LaunchOptions {
   /** 도구가 지원하면 미리 정한 새 세션 ID */
   newSessionId?: string;
   addDirs: string[];
+  /** 실행 폴더 기준의 채팅 첨부 경로 */
+  images?: string[];
   options?: Record<string, string>;
 }
 
@@ -76,6 +78,15 @@ export function str(v: unknown): string | undefined {
 
 export function obj(v: unknown): Record<string, unknown> {
   return v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+}
+
+export function nonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+export function totalTokens(...fields: unknown[]): number | undefined {
+  const counts = fields.filter((field): field is number => typeof field === 'number' && Number.isSafeInteger(field) && field >= 0);
+  return counts.length ? nonNegativeNumber(counts.reduce((sum, count) => sum + count, 0)) : undefined;
 }
 
 /** 응답 본문에서 `## Verification`(또는 `## 검증`) 절을 떼어 낸다. */

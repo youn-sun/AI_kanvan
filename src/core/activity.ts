@@ -25,7 +25,9 @@ export function cardActivity(
   const run = [...runs].sort((a, b) => (a.lastSeenAt < b.lastSeenAt ? -1 : a.lastSeenAt > b.lastSeenAt ? 1 : 0)).at(-1);
   if (!run) return undefined;
   const at = run.endedAt ?? run.lastSeenAt;
-  const base = { at, unread: TERMINAL.has(run.status) && (!seenAt || at > seenAt) };
+  // 끝났거나 응답을 마치고 쉬는 회차를 아직 안 봤으면 "완료(안 봄)". 봤으면 쉬는 중으로만 보인다.
+  const finished = TERMINAL.has(run.status) || run.status === 'idle';
+  const base = { at, unread: finished && (!seenAt || at > seenAt) };
   if (run.status === 'running' && run.changes?.length) return { ...base, file: run.changes.at(-1)!.split(/[\\/]/).at(-1) };
   if (run.statusDetail) return { ...base, text: lintTone(run.statusDetail).text };
   if (run.review) return { ...base, verdict: run.review.verdict };

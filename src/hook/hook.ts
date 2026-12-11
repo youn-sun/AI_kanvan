@@ -1,12 +1,14 @@
 // 에이전트 도구의 Hook에서 실행되는 스크립트. stdin JSON을 보드의 inbox 폴더에 파일로 남긴다.
 // 네트워크를 쓰지 않으므로 외부에서 접근할 수 없다 (N-3). 확장 프로그램이 꺼져 있어도 이벤트가 보존된다.
 // 보드가 이 세션에 남긴 알림(outbox)이 있으면, 맥락을 넣을 수 있는 이벤트의 출력으로 전달한다 (E-12).
+// 보드가 띄운 실행(AGENT_BOARD_ASK)의 PermissionRequest는 채팅에서 사람의 답을 기다렸다가 허용·거부를 돌려준다(permissionAsk).
 // 사용법: hook.js <tool> <inbox 폴더>
 
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { outboxFile } from '../runner/outbox';
+import { ASK_ENV, ASK_WAIT_MS, answerFile, permissionDecision, permissionTitle, requestFile, type AskTool } from '../runner/permissionAsk';
 
 const [tool, inbox] = process.argv.slice(2);
 
@@ -40,6 +42,44 @@ function deliver(input: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(output));
 }
 
+/** 부모(에이전트)가 끝났는지. 끝났으면 더 기다리지 않는다 */
+function parentGone(): boolean {
+  try {
+    process.kill(process.ppid, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** 채팅에 권한 요청을 올리고 답을 기다린다. 답이 없으면 거부로 돌려준다 */
+function askInChat(dir: string, input: Record<string, unknown>, id: string, askTool: AskTool): void {
+  mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${id}.tmp`);
+  writeFileSync(tmp, JSON.stringify({ id, title: permissionTitle(input), input }));
+  renameSync(tmp, path.join(dir, requestFile(id)));
+  const answer = path.join(dir, answerFile(id));
+  const end = Date.now() + ASK_WAIT_MS;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  let optionId: string | undefined;
+  while (Date.now() < end && !parentGone()) {
+    if (existsSync(answer)) {
+      try {
+        optionId = (JSON.parse(readFileSync(answer, 'utf8')) as { optionId?: string }).optionId;
+      } catch {
+        // 쓰는 중이면 다음에 다시 읽는다.
+        Atomics.wait(sleeper, 0, 0, 50);
+        continue;
+      }
+      break;
+    }
+    Atomics.wait(sleeper, 0, 0, 200);
+  }
+  rmSync(path.join(dir, requestFile(id)), { force: true });
+  rmSync(answer, { force: true });
+  process.stdout.write(JSON.stringify(permissionDecision(input, optionId, askTool)));
+}
+
 const chunks: Buffer[] = [];
 process.stdin.on('data', (c: Buffer) => chunks.push(c));
 process.stdin.on('end', () => {
@@ -69,6 +109,8 @@ process.stdin.on('end', () => {
       }),
     );
     renameSync(tmp, path.join(inbox, `${name}.json`));
+    const askDir = process.env[ASK_ENV];
+    if ((tool === 'claude' || tool === 'codex') && askDir && input.hook_event_name === 'PermissionRequest') return askInChat(askDir, input, name, tool);
     deliver(input);
   } catch {
     // Hook 실패가 에이전트 실행을 막지 않게 한다.

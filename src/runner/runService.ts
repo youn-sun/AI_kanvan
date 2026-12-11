@@ -14,6 +14,7 @@ import {
   latestRunStatus,
   nextLoopStep,
   nextRunId,
+  quietRuns,
   reviewSummaryOf,
   runsOfCard,
   type AgentEvent,
@@ -29,7 +30,7 @@ import type { Locale, MessageKey } from '../shared/i18n';
 import type { BoardState, CardSession, RunView, ToExtension, ToolInfo, ToWebview } from '../shared/protocol';
 import { pathExists, readTextIfExists, toJson, writeFileAtomic } from '../storage/fsutil';
 import { addToExclude, changesSince, codeRef, createWorktree, defaultWorkspace, headCommit, isTracked, mergeBase } from './git';
-import { HOOK_FILES, hookCommand, installHooks } from './hookInstall';
+import { HOOK_FILES, hookCommand, installHooks, uninstallHooks } from './hookInstall';
 import { isLinkedEvent, LINKED_SUFFIX } from './runStore';
 import { openInToolUi, resumeInTerminal } from './openSession';
 import { isProcessAlive, spawnAgent, type AgentProcess } from './process';
@@ -89,6 +90,10 @@ const DEFAULT_OPTIONS: RunServiceOptions = { autoCreate: () => false, matcherToo
 const PENDING_LIMIT = 50;
 
 const LIVENESS_POLL_MS = 5000;
+/** 훅이 조용한 회차를 찾는 간격 */
+const QUIET_CHECK_MS = 60_000;
+/** 실행 기록이 생긴 뒤 프로세스 정보가 붙기까지 기다리는 시간. 이보다 오래 PID가 없으면 죽은 창의 흔적으로 본다 */
+const LAUNCH_GRACE_MS = 2 * 60_000;
 /** 보드를 자주 다시 읽어도 worktree git 명령은 이 간격 이상으로만 실행한다. */
 const CODE_REF_INTERVAL_MS = 3000;
 
@@ -102,6 +107,10 @@ export class RunService implements RunsBridge, vscode.Disposable {
   private readonly procs = new Map<string, AgentProcess>();
   private readonly codeRefs = new Map<string, string | undefined>();
   private readonly timers: NodeJS.Timeout[] = [];
+  /** 세션(도구:세션 ID)별로 마지막으로 순번을 매긴 훅의 시각(밀리초·고해상도)과 순번 */
+  private readonly hookClock = new Map<string, { order: number; hr?: bigint; seq: number }>();
+  /** 재시작 뒤 되살려 지켜보는 프로세스(출력은 잃었지만 살아 있다). 조용한 회차 검사에서 뺀다 */
+  private readonly orphans = new Set<string>();
   private lock: Promise<unknown> = Promise.resolve();
   private hookTools: ToolId[] = [];
   private codeRefsAt = 0;
@@ -153,6 +162,23 @@ export class RunService implements RunsBridge, vscode.Disposable {
     await this.detectTools();
     await this.recover();
     await this.processInbox();
+    // 훅이 오래 조용한 작업 중 회차는 "알 수 없음"으로 바꾼다(중단·취소 때 훅이 안 오는 경우). 새 이벤트가 오면 되살아난다.
+    this.timers.push(setInterval(() => void this.markQuietRuns().catch((err) => this.report(err)), QUIET_CHECK_MS));
+  }
+
+  private async markQuietRuns(): Promise<void> {
+    // 보드가 띄운 프로세스와, 재시작 뒤 되살려 지켜보는 프로세스는 살아 있으니 뺀다.
+    const quiet = quietRuns(this.state, Date.now(), (r) => this.procs.has(this.key(r.cardId, r.runId)) || this.orphans.has(this.key(r.cardId, r.runId)));
+    if (!quiet.length) return;
+    for (const r of quiet) {
+      await this.serial(async () => {
+        // 기다리는 사이 이벤트가 왔으면 그대로 둔다.
+        const current = this.findRun(r.cardId, r.runId);
+        if (current?.status !== 'running' || current.lastSeenAt !== r.lastSeenAt) return;
+        await this.updateRun(r.cardId, r.runId, { status: 'unknown', statusDetail: this.board.t('msg.hookQuiet') });
+      });
+    }
+    this.board.refresh();
   }
 
   // ---- RunsBridge ----
@@ -172,7 +198,7 @@ export class RunService implements RunsBridge, vscode.Disposable {
       const run = this.latestRun(cardId, role);
       if (!run || run.external) return false;
       if (run.status === 'running' || run.status === 'stopping' || run.status === 'waiting') return true;
-      return run.status === 'input_required' && this.procs.has(this.key(cardId, run.runId));
+      return (run.status === 'input_required' || run.status === 'idle') && this.procs.has(this.key(cardId, run.runId));
     });
   }
 
@@ -188,7 +214,7 @@ export class RunService implements RunsBridge, vscode.Disposable {
     return this.unlinked.filter((u) => !u.dismissed).map(({ tool, sessionId, cwd, prompt }) => ({ tool, sessionId, cwd, prompt }));
   }
 
-  async runs(cardId: string): Promise<{ runs: RunView[]; sessions: Partial<Record<Role, string>> }> {
+  async runs(cardId: string): Promise<{ runs: RunView[]; sessions: Partial<Record<Role, string>>; sessionTools: Partial<Record<Role, ToolId>> }> {
     const card = this.board.getCard(cardId);
     const current = card ? await this.hashInputs(card) : {};
     const progress = await this.board.progress(cardId);
@@ -210,11 +236,15 @@ export class RunService implements RunsBridge, vscode.Disposable {
       }),
     );
     const sessions: Partial<Record<Role, string>> = {};
+    const sessionTools: Partial<Record<Role, ToolId>> = {};
     for (const role of ROLES) {
       const b = this.sessions[cardId]?.[role];
-      if (b) sessions[role] = `${this.board.t(`tool.${b.tool}`)} · ${b.sessionId}`;
+      if (b) {
+        sessions[role] = `${this.board.t(`tool.${b.tool}`)} · ${b.sessionId}`;
+        sessionTools[role] = b.tool;
+      }
     }
-    return { runs, sessions };
+    return { runs, sessions, sessionTools };
   }
 
   async handle(msg: ToExtension): Promise<boolean> {
@@ -259,6 +289,11 @@ export class RunService implements RunsBridge, vscode.Disposable {
       case 'openSession':
         await this.openSession(msg.dir, msg.tool, msg.sessionId);
         return true;
+      case 'openRoleTerminal': {
+        const b = this.sessions[msg.dir]?.[msg.role];
+        if (b) await this.openSession(msg.dir, b.tool, b.sessionId, true);
+        return true;
+      }
       case 'requestReview':
         await this.requestReview(msg.dir);
         return true;
@@ -477,7 +512,7 @@ export class RunService implements RunsBridge, vscode.Disposable {
       return id;
     });
     await writeFileAtomic(path.join(this.store.runDir(cardId), `${runId}.prompt.md`), prompt);
-    if (!opts.resume && launch.presetSessionId) await this.bind(cardId, role, agent.tool, launch.presetSessionId, true);
+    if (!opts.resume && launch.presetSessionId) await this.bind(cardId, role, agent.tool, launch.presetSessionId, true, cwd);
 
     let proc: AgentProcess;
     try {
@@ -553,11 +588,13 @@ export class RunService implements RunsBridge, vscode.Disposable {
     if (!run) return;
     // 기록 갱신이 실패해도 종료 이벤트는 반드시 보낸다.
     await this.serial(() => this.updateRun(cardId, runId, { process: undefined })).catch((err) => this.report(err));
-    if (run.stopRequestedAt) {
+    // 기다리는 사이 Stop 훅 등으로 상태가 바뀌었을 수 있으니 최신 기록으로 판단한다.
+    const latest = this.findRun(cardId, runId) ?? run;
+    if (latest.stopRequestedAt) {
       await this.dispatch(this.runnerEvent(cardId, runId, tool, 'run.stopped'));
     } else if (res.code === 0) {
-      // headless 실행이 권한 요청으로 끝났으면 "사용자 입력 필요"를 유지한다.
-      if (run.status !== 'input_required') await this.dispatch(this.runnerEvent(cardId, runId, tool, 'run.ended'));
+      // headless 실행이 권한 요청으로 끝났으면 "승인 대기"를 유지한다. 쉬는 중(idle)은 프로세스가 끝났으니 종료로 본다.
+      if (latest.status !== 'input_required') await this.dispatch(this.runnerEvent(cardId, runId, tool, 'run.ended'));
       else await this.afterRun(cardId, runId);
     } else {
       const error = res.stderrTail.split('\n').slice(-5).join('\n') || `exit ${res.code ?? res.signal}`;
@@ -598,9 +635,15 @@ export class RunService implements RunsBridge, vscode.Disposable {
   async dispatch(incoming: AgentEvent): Promise<void> {
     const event = await this.followRebind(incoming);
     const { effects, changed } = await this.serial(async () => {
-      await this.store.appendEvent(event);
+      // 이미 처리한 이벤트는 로그에 다시 쓰지 않는다(어차피 무시되고, 같은 ID가 로그에 겹치면 적용 경계가 흐려진다).
+      if (this.state.seenEventIds.includes(event.eventId)) return { effects: [], changed: undefined };
+      const { end, foreign } = await this.store.appendEvent(event);
+      // 같은 폴더를 연 다른 창이 그사이 덧붙인 이벤트를 먼저 반영한다. 그래야 아래에서 저장하는 경계(내 이벤트)가
+      // 내가 반영하지 않은 이벤트를 건너뛰지 않는다. 그 이벤트의 후속 처리(카드 이동 등)는 쓴 창이 맡는다.
+      for (const f of foreign) this.state = applyEvent(this.state, f).state;
       const result = applyEvent(this.state, event);
-      this.state = result.state;
+      // 경계는 방금 덧붙인 줄이다. 끝 위치를 함께 남겨 같은 ID가 로그에 겹쳐도 정확히 찾게 한다.
+      this.state = { ...result.state, lastEventOffset: end };
       await this.store.saveRuns(this.state);
       // E-5: 새로 알게 된 세션을 역할에 연결한다.
       const changed = result.changed;
@@ -755,15 +798,19 @@ export class RunService implements RunsBridge, vscode.Disposable {
 
   /** 출력을 잃은 채 살아 있는 프로세스는 끝날 때까지 지켜본다. */
   private watchOrphan(run: RunRecord): void {
+    const key = this.key(run.cardId, run.runId);
+    this.orphans.add(key);
     const timer = setInterval(() => {
       void (async () => {
         const current = this.findRun(run.cardId, run.runId);
         if (!current?.process || !ACTIVE.has(current.status)) {
           clearInterval(timer);
+          this.orphans.delete(key);
           return;
         }
         if (!(await isProcessAlive(current.process.pid, current.process.startedAt))) {
           clearInterval(timer);
+          this.orphans.delete(key);
           await this.dispatch(this.runnerEvent(run.cardId, run.runId, run.tool, 'process.lost', { reason: 'process ended without end event' }));
         }
       })().catch((err) => this.report(err));
@@ -773,11 +820,11 @@ export class RunService implements RunsBridge, vscode.Disposable {
 
   // ---- 세션 (E-5 ~ E-8) ----
 
-  private async bind(cardId: string, role: Role, tool: ToolId, sessionId: string, quiet = false): Promise<boolean> {
-    return this.serial(() => this.bindUnlocked(cardId, role, tool, sessionId, quiet));
+  private async bind(cardId: string, role: Role, tool: ToolId, sessionId: string, quiet = false, cwd?: string): Promise<boolean> {
+    return this.serial(() => this.bindUnlocked(cardId, role, tool, sessionId, quiet, cwd));
   }
 
-  private async bindUnlocked(cardId: string, role: Role, tool: ToolId, sessionId: string, quiet: boolean): Promise<boolean> {
+  private async bindUnlocked(cardId: string, role: Role, tool: ToolId, sessionId: string, quiet: boolean, cwd?: string): Promise<boolean> {
     for (const [otherCard, roles] of Object.entries(this.sessions)) {
       for (const [otherRole, b] of Object.entries(roles)) {
         if (b && b.tool === tool && b.sessionId === sessionId && (otherCard !== cardId || otherRole !== role)) {
@@ -790,7 +837,10 @@ export class RunService implements RunsBridge, vscode.Disposable {
         }
       }
     }
-    this.sessions = { ...this.sessions, [cardId]: { ...this.sessions[cardId], [role]: { tool, sessionId } } };
+    // 같은 세션을 다시 연결하면 앞서 알던 폴더를 유지한다.
+    const prev = this.sessions[cardId]?.[role];
+    const keepCwd = cwd ?? (prev?.tool === tool && prev.sessionId === sessionId ? prev.cwd : undefined);
+    this.sessions = { ...this.sessions, [cardId]: { ...this.sessions[cardId], [role]: { tool, sessionId, ...(keepCwd ? { cwd: keepCwd } : {}) } } };
     await this.store.saveSessions(this.sessions);
     return true;
   }
@@ -822,7 +872,7 @@ export class RunService implements RunsBridge, vscode.Disposable {
       sessions.map((s) => ({ label: s.id, description: new Date(s.updatedAt).toLocaleString(), detail: s.title })),
       { placeHolder: this.board.t('runs.pickSession') },
     );
-    if (pick && (await this.bind(cardId, role, tool, pick.label))) await this.postRuns(cardId);
+    if (pick && (await this.bind(cardId, role, tool, pick.label, false, cwd))) await this.postRuns(cardId);
   }
 
   /** E-8: 카드를 알 수 없는 세션의 이벤트. worktree 경로로 카드를 찾고, 못 찾으면 연결 대기 목록에 둔다. */
@@ -836,7 +886,7 @@ export class RunService implements RunsBridge, vscode.Disposable {
       if (role) target = { cardId: worktreeCard.id, role };
     }
     if (target) {
-      await this.attachExternal(target.cardId, target.role, event.tool, event.toolSessionId, event.occurredAt);
+      await this.attachExternal(target.cardId, target.role, event.tool, event.toolSessionId, event.occurredAt, undefined, event.payload?.cwd);
       await this.dispatchLinked(event, target.cardId, this.latestRun(target.cardId, target.role)?.runId);
       return;
     }
@@ -903,7 +953,7 @@ export class RunService implements RunsBridge, vscode.Disposable {
     this.linking.add(key);
     try {
       const decision = await this.decide(prompt, event.tool, worktreeCardId);
-      const result = await this.applyDecision(decision, prompt, event.tool, sessionId);
+      const result = await this.applyDecision(decision, prompt, event.tool, sessionId, event.payload?.cwd ?? buffered.find((e) => e.payload?.cwd)?.payload?.cwd);
       const events = this.pending.get(key) ?? [];
       this.pending.delete(key);
       if (!result.linked) {
@@ -958,6 +1008,7 @@ export class RunService implements RunsBridge, vscode.Disposable {
     prompt: string,
     tool: ToolId,
     sessionId: string,
+    cwd?: string,
   ): Promise<{ linked: false } | { linked: true; cardId: string }> {
     const created = !d.cardId;
     let card = d.cardId ? this.board.getCard(d.cardId) : await this.board.createCard(d.title);
@@ -989,7 +1040,9 @@ export class RunService implements RunsBridge, vscode.Disposable {
       this.board.refresh();
       return { linked: false };
     }
-    await this.serial(() => this.bindUnlocked(card!.id, 'implementer', tool, sessionId, true));
+    // 연결 대기 목록에 있던 세션이면 그 세션이 시작된 폴더도 함께 기록한다(터미널에서 이어 열 때 쓴다).
+    const found = cwd ?? this.unlinked.find((u) => u.tool === tool && u.sessionId === sessionId)?.cwd;
+    await this.serial(() => this.bindUnlocked(card!.id, 'implementer', tool, sessionId, true, found));
     await this.attachExternal(card.id, 'implementer', tool, sessionId, new Date().toISOString(), card);
     void vscode.window.showInformationMessage(this.board.t(created ? 'msg.autoCreated' : 'msg.autoLinked', params));
     this.board.refresh();
@@ -1012,10 +1065,10 @@ export class RunService implements RunsBridge, vscode.Disposable {
   }
 
   /** 사용자가 직접 시작한 세션을 카드의 실행 회차로 기록한다. */
-  private async attachExternal(cardId: string, role: Role, tool: ToolId, sessionId: string, at: string, known?: Card): Promise<void> {
+  private async attachExternal(cardId: string, role: Role, tool: ToolId, sessionId: string, at: string, known?: Card, cwd?: string): Promise<void> {
     const card = this.board.getCard(cardId) ?? known;
     if (!card) return;
-    await this.bind(cardId, role, tool, sessionId, true);
+    await this.bind(cardId, role, tool, sessionId, true, cwd);
     await this.serial(async () => {
       const latest = this.latestRun(cardId, role);
       if (latest?.external && latest.toolSessionId === sessionId && !['ended', 'stopped', 'error'].includes(latest.status)) return;
@@ -1051,7 +1104,8 @@ export class RunService implements RunsBridge, vscode.Disposable {
       { placeHolder: this.board.t('msg.pickRole') },
     );
     if (!rolePick) return;
-    if (!(await this.bind(cardPick.label, rolePick.role, tool, sessionId))) return;
+    const found = this.unlinked.find((u) => u.tool === tool && u.sessionId === sessionId)?.cwd;
+    if (!(await this.bind(cardPick.label, rolePick.role, tool, sessionId, false, found))) return;
     await this.attachExternal(cardPick.label, rolePick.role, tool, sessionId, new Date().toISOString());
     await this.dropUnlinked(tool, sessionId);
   }
@@ -1094,7 +1148,8 @@ export class RunService implements RunsBridge, vscode.Disposable {
       );
       return false;
     }
-    if (!(await this.bind(cardId, r, t, sessionId))) return false;
+    const found = this.unlinked.find((u) => u.tool === t && u.sessionId === sessionId)?.cwd;
+    if (!(await this.bind(cardId, r, t, sessionId, false, found))) return false;
     if (this.unlinked.some((u) => u.tool === t && u.sessionId === sessionId)) {
       this.unlinked = this.unlinked.filter((u) => !(u.tool === t && u.sessionId === sessionId));
       await this.store.saveUnlinked(this.unlinked);
@@ -1156,14 +1211,27 @@ export class RunService implements RunsBridge, vscode.Disposable {
       const name = path.basename(item.file, '.json');
       const order = Number(name.split('-')[0]) || Date.parse(item.receivedAt);
       const parsed = TOOL_IDS.includes(item.tool) ? ADAPTERS[item.tool].parseHook(item.input) : [];
+      // 파일 이름: <밀리초>-<고해상도 시각(ns)>-<무작위>. 고해상도 시각은 기기의 단조 시계라 훅 프로세스끼리 비교할 수 있다.
+      const hrPart = name.split('-')[1];
+      const hr = hrPart && /^\d+$/.test(hrPart) ? BigInt(hrPart) : undefined;
+      // 순번은 훅이 쓰인 시각으로 정한다. 같은 밀리초 안에서는 고해상도 시각으로 앞뒤를 가린다.
+      // - 더 늦게 쓰인 훅: 앞 훅보다 한 칸 큰 순번(같은 밀리초라 이름만으로는 순번이 같아지는 것을 막는다)
+      // - 더 일찍 쓰인 훅이 다음 배치로 늦게 도착: 원래의 작은 순번 → 늦은 이벤트로 걸러진다
+      // 순서는 세션마다 따로 센다(순번은 회차별로 비교하므로, 다른 세션의 훅이 끼어도 영향을 받지 않게).
+      const key = `${item.tool}:${parsed[0]?.sessionId ?? ''}`;
+      const last = this.hookClock.get(key) ?? { order: 0, seq: 0 };
+      const later = order > last.order || (order === last.order && (hr === undefined || last.hr === undefined || hr > last.hr));
+      const start = later && order === last.order ? last.seq + 1 : order * 100;
+      if (later) this.hookClock.set(key, { order, hr, seq: Math.max(last.seq, start + Math.max(0, parsed.length - 1)) });
       for (const [i, p] of parsed.entries()) {
+        const seq = start + i;
         await this.dispatch(
           this.toEvent(p, {
             cardId: item.cardId,
             runId: item.runId,
             tool: item.tool,
             source: 'hook',
-            seq: order * 100 + i,
+            seq,
             id: `hook:${name}:${i}`,
             at: item.receivedAt,
           }),
@@ -1264,23 +1332,77 @@ export class RunService implements RunsBridge, vscode.Disposable {
    * 카드의 에이전트 칩: 세션을 연다. 사용자가 도구에서 연 세션은 그 도구의 채팅 화면에서 연다.
    * 보드가 실행한 CLI 세션은 채팅 목록에 없을 수 있어 worktree 터미널에서 이어 연다.
    */
-  private async openSession(cardId: string, tool: ToolId, sessionId: string): Promise<void> {
+  private async openSession(cardId: string, tool: ToolId, sessionId: string, terminal = false): Promise<void> {
     const run = runsOfCard(this.state, cardId)
       .filter((r) => r.tool === tool && r.toolSessionId === sessionId)
       .at(-1);
-    if (run && !run.external && ACTIVE.has(run.status)) {
+    if (await this.sessionBusy(cardId, tool, sessionId, run)) {
       // 실행 중인 세션을 이어 열면 같은 세션에 두 곳에서 입력하게 된다.
       void vscode.window.showInformationMessage(this.board.t('msg.sessionBusy'));
       return;
     }
-    if ((!run || run.external) && (await openInToolUi(tool, sessionId))) return;
+    // "터미널에서 이어 하기"는 도구 화면을 건너뛰고 늘 터미널의 CLI로 연다.
+    if (!terminal && (!run || run.external) && (await openInToolUi(tool, sessionId))) return;
     const binary = this.binaries[tool];
     if (!binary) {
       void vscode.window.showWarningMessage(this.board.t('runs.notInstalled', { tool: this.board.t(`tool.${tool}`) }));
       return;
     }
-    const worktree = run?.worktree ? path.resolve(this.board.root, run.worktree) : undefined;
-    resumeInTerminal(tool, binary, sessionId, worktree && (await pathExists(worktree)) ? worktree : this.board.root);
+    // CLI는 세션을 시작한 폴더에서 열어야 찾는다: 연결할 때 기록한 폴더 → 회차의 worktree → 카드 worktree → 저장소 루트
+    const bound = Object.values(this.sessions[cardId] ?? {}).find((b) => b?.tool === tool && b.sessionId === sessionId);
+    const card = this.board.getCard(cardId);
+    const candidates = [bound?.cwd, run?.worktree ? path.resolve(this.board.root, run.worktree) : undefined, card ? this.worktreeAbs(card) : undefined];
+    let cwd = this.board.root;
+    for (const c of candidates) {
+      if (c && (await pathExists(c))) {
+        cwd = c;
+        break;
+      }
+    }
+    // 폴더를 확인하는 사이 보드가 재개를 시작했거나 다른 창이 새 실행을 띄웠을 수 있다. 열기 직전에 최신 상태로 다시 본다.
+    const latest = runsOfCard(this.state, cardId).filter((r) => r.tool === tool && r.toolSessionId === sessionId).at(-1);
+    const busy = await this.sessionBusy(cardId, tool, sessionId, latest);
+    // 디스크 조회를 기다리는 사이 새 실행이 준비를 마쳤을 수 있으므로, 조회가 끝난 지금의 메모리를 다시 본다.
+    // 이 확인과 터미널 열기 사이에는 await가 없다(그사이 이 창에서 실행이 시작되지 않는다).
+    if (busy || this.sessionBusyHere(cardId, tool, sessionId)) {
+      void vscode.window.showInformationMessage(this.board.t('msg.sessionBusy'));
+      return;
+    }
+    resumeInTerminal(tool, binary, sessionId, cwd);
+  }
+
+  /**
+   * 이 창의 메모리만 보는 즉시 확인(await 없음). 부른 순간의 상태에서 이 세션의 회차를 모두 본다:
+   * 그 세션이 연결된 역할을 시작 준비 중이거나, 이 창이 그 세션의 어느 회차든 프로세스를 갖고 있음.
+   */
+  private sessionBusyHere(cardId: string, tool: ToolId, sessionId: string): boolean {
+    const roles = this.sessions[cardId] ?? {};
+    if (ROLES.some((role) => roles[role]?.tool === tool && roles[role]?.sessionId === sessionId && this.starting.has(this.key(cardId, role)))) return true;
+    return runsOfCard(this.state, cardId).some((r) => {
+      if (r.external || r.tool !== tool || r.toolSessionId !== sessionId) return false;
+      const key = this.key(cardId, r.runId);
+      return this.procs.has(key) || this.orphans.has(key);
+    });
+  }
+
+  /**
+   * 보드가 이 세션을 쓰고 있는지. 기록된 상태가 아니라 실제 프로세스로 판단한다.
+   * - 그 세션이 연결된 역할을 시작(재개) 준비 중
+   * - 이 창이 띄운 프로세스나 재시작 뒤 지켜보는 프로세스가 있음
+   * - 다른 창이 띄운 프로세스가 아직 살아 있음
+   * 승인 요청 등으로 CLI가 이미 끝난 회차는 상태가 "입력 필요"여도 열 수 있다.
+   */
+  private async sessionBusy(cardId: string, tool: ToolId, sessionId: string, run: RunRecord | undefined): Promise<boolean> {
+    if (this.sessionBusyHere(cardId, tool, sessionId)) return true;
+    // 이 창의 기록과 디스크의 기록(다른 창이 막 시작한 실행 포함)을 함께 본다.
+    const disk = (await this.store.peekRuns()).filter((r) => r.cardId === cardId && r.tool === tool && r.toolSessionId === sessionId);
+    const candidates = [...(run ? [run] : []), ...disk].filter((r) => !r.external);
+    for (const r of candidates) {
+      // 다른 창이 프로세스를 띄우는 중(아직 PID 없음). 오래 머문 기록은 죽은 창의 흔적으로 본다.
+      if (r.status === 'waiting' && !r.process && Date.now() - Date.parse(r.startedAt) < LAUNCH_GRACE_MS) return true;
+      if (r.process && ACTIVE.has(r.status) && (await isProcessAlive(r.process.pid, r.process.startedAt))) return true;
+    }
+    return false;
   }
 
   cardActivity(cardId: string): CardActivity | undefined {
@@ -1337,6 +1459,28 @@ export class RunService implements RunsBridge, vscode.Disposable {
     const rel = (f: string) => path.relative(path.dirname(this.board.root), f);
     void vscode.window.showInformationMessage(this.board.t('msg.hooksInstalled', { files: files.map(rel).join(', ') }));
     if (skipped.length) void vscode.window.showWarningMessage(this.board.t('msg.hooksSkipped', { files: skipped.map(rel).join(', ') }));
+  }
+
+  /** 훅 끄기: 작업 폴더와 카드 worktree의 도구 설정에서 우리 훅만 지운다. 다른 훅은 남긴다. */
+  async uninstallHooksCommand(): Promise<void> {
+    const dirs = [this.board.root];
+    for (const card of this.board.allCards()) {
+      const wt = this.worktreeAbs(card);
+      if (wt && (await pathExists(wt))) dirs.push(wt);
+    }
+    const files: string[] = [];
+    for (const dir of dirs) {
+      for (const tool of TOOL_IDS) {
+        const file = await uninstallHooks(dir, tool).catch(() => undefined);
+        if (file) files.push(file);
+      }
+    }
+    this.hookTools = [];
+    await writeFileAtomic(this.hookStateFile, toJson({ tools: [] }));
+    const rel = (f: string) => path.relative(path.dirname(this.board.root), f);
+    void vscode.window.showInformationMessage(
+      files.length ? this.board.t('msg.hooksRemoved', { files: files.map(rel).join(', ') }) : this.board.t('msg.hooksNoneRemoved'),
+    );
   }
 
   /** 보드를 다시 읽기 전에 Hook 이벤트와 코드 버전을 갱신한다. */

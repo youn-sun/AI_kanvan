@@ -461,7 +461,9 @@ export function CodeEditLayer({ dir, payload, canAsk, children }: { dir: string;
   const [value, setValue] = useState('');
   const [instruction, setInstruction] = useState('');
 
-  useEffect(() => setPop(undefined), [payload.source]);
+  useEffect(() => {
+    setPop(undefined);
+  }, [payload.source]);
 
   const saveLiteral = (literal: CanvasLiteral, text: string) => {
     if (payload.source === undefined || norm(text) === norm(literal.value)) return;

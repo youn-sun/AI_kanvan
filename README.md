@@ -41,6 +41,9 @@ Cursor·VS Code 안에서 에이전트 작업을 카드 단위로 관리하는 �
 | Agent Board: 에이전트 세션 Hook 설치 | 도구에서 직접 시작한 세션도 카드에 반영되도록 Hook을 설치합니다 |
 | Agent Board: 에이전트 CLI 다시 찾기 | 설치된 CLI와 버전을 다시 확인합니다 |
 | Agent Board: 설정 열기 | 구분, 연결할 도구, 리뷰·실행 옵션, 카드 자동 생성을 한곳에서 설정합니다 |
+| Agent Board: AI 채팅 열기 (Claude Code · Codex · Cursor) | 세 AI가 같은 대화를 공유하는 채팅 패널을 엽니다 |
+| Agent Board: AI 채팅 모델 선택 (Fable · Opus · GPT …) | 채팅 AI별 모델을 고릅니다. 목록에 없는 이름은 입력창에 쳐서 씁니다 |
+| Agent Board: GPT·Cursor 자문 → 코딩 오케스트레이션 실행 | 요청을 GPT·Cursor에 보내 계획을 맞추고, 코딩 에이전트가 구현한 뒤 두 쪽이 리뷰합니다 |
 
 ## 설정
 
@@ -51,6 +54,7 @@ Cursor·VS Code 안에서 에이전트 작업을 카드 단위로 관리하는 �
 | `agentBoard.toolPaths` | PATH에서 찾지 못하는 CLI 경로. 예: `{ "claude": "/opt/claude/bin/claude" }` |
 | `agentBoard.autoCreateCards` | 연결되지 않은 세션의 첫 요청으로 카드를 만들거나 갱신합니다. 기본 `true` |
 | `agentBoard.matcherTool` | 요청이 어느 카드에 속하는지 판단할 CLI. `auto`(Claude Code → Codex → Cursor), 도구 이름, `none`(키워드 비교만) |
+| `agentBoard.chatModels` | AI 채팅에서 쓸 에이전트별 모델. 예: `{ "codex": "gpt-6-sol" }`. 비우면 각 CLI 기본값(또는 `.agent-board/orchestra.json`) |
 
 카드의 `card.json`에서 에이전트별 옵션을 지정할 수 있습니다.
 
@@ -81,7 +85,81 @@ Cursor·VS Code 안에서 에이전트 작업을 카드 단위로 관리하는 �
 - 오류(등록 불가): 유형·필수 선택 필드·서비스명·할 일 제목·배경·목적·할 일·완료 기준이 비어 있음, 키나 토큰으로 보이는 글
 - 경고: "개발 완료"·"정상 동작" 같은 완료 기준, "미정"·"TBD", 기대 결과와 실제 결과가 없는 버그
 
-같은 서비스에 제목이 비슷한 티켓이 있으면 후보로 보여 줍니다. 같은 일이면 **이 티켓에 연결**로 기존 티켓을 카드에 연결하세요. 담당자는 Jira 자동화에 맡기므로 보내지 않습니다. Jira가 응답하지 않으면 다시 만들지 않고, 최근 30분 안에 내가 만든 같은 제목의 티켓을 찾아 연결합니다. 찾지 못하면 Jira에서 직접 확인하라고 알립니다.
+같은 서비스에 제목이 비슷한 티켓이 있으면 후보로 보여 줍니다. 같은 일이면 **이 티켓에 연결**로 기존 티켓을 카드에 연결하세요. **나를 담당자로 지정**이 켜져 있으면(기본값) 연결한 계정을 담당자로 지정합니다. 프로젝트의 만들기 화면에 담당자 필드가 없으면 담당자 없이 만든 뒤 바로 지정합니다. Jira가 응답하지 않으면 다시 만들지 않고, 최근 30분 안에 내가 만든 같은 제목의 티켓을 찾아 연결합니다. 찾지 못하면 Jira에서 직접 확인하라고 알립니다.
+
+## AI 채팅 (Claude Code · Codex · Cursor)
+
+세 AI와 한 대화방에서 함께 작업합니다. 보드 위쪽의 **AI 채팅** 버튼이나 명령 팔레트(`Ctrl+Shift+P` / `Cmd+Shift+P`)의 **Agent Board: AI 채팅 열기**로 엽니다.
+
+- **받을 AI 고르기**: 입력창 아래에서 Claude Code·Codex·Cursor 중 하나를 고르면 그 AI가 받습니다. 메시지에 `@claude`·`@codex`·`@cursor`를 쓰면 선택과 상관없이 멘션한 AI가 받습니다. `@`를 입력하면 자동완성이 뜨고, 받을 AI가 입력창 아래에 강조됩니다.
+  - `@all`(또는 `@모두`)은 세 AI에게 차례로 보냅니다. 뒤에 답하는 AI는 앞 AI의 답을 보고 답합니다.
+  - 별칭도 받습니다: `@gpt`→Codex, `@클로드`·`@코덱스`·`@커서`, 오타 `@cladue`. `@claude한테`·`@gpt랑`처럼 조사가 붙어도 됩니다.
+- **맥락 공유**: 각 AI는 자기 CLI 세션을 이어 가고, 보낼 때마다 그 AI가 아직 못 본 메시지(사용자 요청과 다른 AI의 답)를 함께 받습니다. 그래서 Claude에게만 말한 내용을 Codex가 알고, Codex의 답을 Cursor가 이어받습니다. 세션이 사라졌으면 새 세션으로 대화 전체를 다시 보냅니다.
+- **모델 선택**: 입력창 아래 **모델** 메뉴에서 받을 AI의 모델을 고릅니다(멘션한 AI가 하나면 그 AI의 모델). 명령 **Agent Board: AI 채팅 모델 선택**으로도 바꿀 수 있습니다. 다음 메시지부터 적용되고 대화는 이어집니다. 답마다 그 답을 쓴 모델이 표시됩니다.
+  - Claude Code: `fable`·`opus`·`sonnet`·`haiku`(각 계열의 최신)나 `claude-fable-5-2`·`claude-opus-5-5` 같은 전체 이름
+  - Codex: 로그인한 계정의 모델 목록(`~/.codex/models_cache.json`)
+  - Cursor: `cursor-agent --list-models`가 알려 주는 모델
+  - **다른 모델 입력…**으로 목록에 없는 이름을 그대로 넘길 수 있습니다. **CLI 기본값**은 각 CLI 설정을 따릅니다. 채팅에서 고른 모델이 `agentBoard.chatModels` 설정보다 우선합니다.
+- **파일 수정 허용**: 켜면 AI가 파일을 고치고 명령을 실행할 수 있습니다(Claude Code `acceptEdits`, Codex `workspace-write`). 끄면 읽고 답만 합니다(Cursor는 `ask` 모드).
+- **진행 표시·중지**: 작업 중인 AI는 지금 하는 일(예: `$ npm test`, `Read src/a.ts`)과 경과 시간을 보여 주고, **중지**로 멈출 수 있습니다. 고친 파일과 답변 속 파일 경로를 누르면 편집기에서 열립니다.
+- **새 대화**를 두 번 누르면 대화와 세션을 지웁니다. 대화는 `.agent-board/local/chat/room.json`에 저장되어 창을 다시 열어도 이어집니다(Git에는 올라가지 않습니다).
+
+다른 AI에게 동시에 보내면 병렬로 일합니다. 같은 파일을 함께 고치면 서로 덮어쓸 수 있으니, 수정 작업은 한 AI씩 맡기는 것이 안전합니다.
+
+## GPT·Cursor 자문 → 코딩 오케스트레이션
+
+요청 하나를 GPT와 Cursor에 보내고, 두 답을 바탕으로 코딩 에이전트가 코드를 고칩니다.
+
+1. **자문**: GPT와 Cursor에 같은 요청을 동시에 보냅니다. GPT는 설계(요구사항 해석·설계 결정·위험·테스트 전략)를, Cursor는 코드베이스(고칠 파일·함수·기존 패턴·구체적 수정 단계)를 맡습니다.
+2. **토론**: 상대의 답을 서로에게 넘겨 계획을 고칩니다. 같은 세션을 이어 가므로 앞의 대화를 기억합니다. 의견이 갈리면 무엇을 왜 만들지는 GPT를, 어디에 어떻게 넣을지는 Cursor를 따릅니다.
+3. **작업 지시서**: 두 사람의 최종 계획(단계·파일·위험·테스트)을 `brief.md`로 합칩니다.
+4. **구현**: 코딩 에이전트(기본 Claude Code)가 지시서대로 코드를 고치고 검사를 돌립니다.
+5. **리뷰·수정**: 시작 이후 바뀐 부분의 diff를 GPT와 Cursor가 리뷰합니다. 지적이 있으면 코더가 고치고 다시 리뷰합니다(기본 최대 2회).
+
+자문자 한쪽이 실패하면 남은 쪽만으로 계속합니다. 응답 시간 초과나 일시적 오류는 다시 시도하고(기본 1회), 둘 다 실패하면 구현하지 않고 멈춥니다. 시작할 때 이미 고쳐져 있던 파일은 기준에 포함되므로 리뷰 대상에서 빠집니다.
+
+**실행**: 명령 팔레트에서 **Agent Board: GPT·Cursor 자문 → 코딩 오케스트레이션 실행**을 고르고 요청과 카드(선택)를 지정하면 터미널에서 진행됩니다. `Ctrl+C`로 멈출 수 있습니다. 터미널에서 직접 실행할 수도 있습니다.
+
+```sh
+npm run build
+node dist/orchestra.js "calc.js에 divide 함수를 추가하고 테스트도 써줘"
+node dist/orchestra.js --card TASK-5 --coder codex --rounds 2 -f request.md
+node dist/orchestra.js --help   # 전체 옵션
+```
+
+카드를 지정하면 그 카드의 intent·spec·plan을 맥락으로 보내고, 코더가 끝낸 plan.md 항목에 체크합니다. 실행 기록은 `.agent-board/local/orchestra/<실행 ID>/`에 남습니다. 이 폴더는 Git에 올라가지 않습니다.
+
+- `transcript.md`·`transcript.json`: 오간 요청과 응답 전체, 세션 ID, 바뀐 파일, 결과
+- `brief.md`: 코더에게 보낸 작업 지시서
+- `logs/`: 각 CLI의 stdout 원문
+
+**연동 방식**
+
+| 참여자 | 기본 | 다른 방식 |
+| --- | --- | --- |
+| GPT | Codex CLI (`codex exec --json`, 읽기 전용 샌드박스, ChatGPT 로그인) | `--gpt openai`: OpenAI Responses API. `OPENAI_API_KEY`와 `--gpt-model`(또는 `OPENAI_MODEL`)이 필요합니다. 파일을 읽지 못하므로 카드 문서 내용을 붙여 보냅니다 |
+| Cursor | Cursor CLI (`cursor-agent -p --mode ask`, 읽기 전용) | `cursor.mode: "plan"` |
+| 코더 | Claude Code (`--permission-mode acceptEdits`) | `--coder codex`(workspace-write) · `--coder cursor` |
+
+**팀 기본값**은 `.agent-board/orchestra.json`에 둡니다. 명령줄 옵션이 이 값을 덮어씁니다. API 키는 이 파일에 넣지 말고 환경 변수로 넘기세요.
+
+```json
+{
+  "gpt": { "backend": "codex" },
+  "cursor": { "enabled": true, "mode": "ask" },
+  "coder": { "tool": "claude", "permissionMode": "acceptEdits" },
+  "rounds": 1,
+  "maxFixes": 2,
+  "review": true,
+  "consultTimeoutMin": 10,
+  "coderTimeoutMin": 40,
+  "retries": 1
+}
+```
+
+GPT가 `model ... is not supported when using Codex with a ChatGPT account`로 실패하면 `~/.codex/config.toml`의 기본 모델을 이 계정에서 쓸 수 없는 것입니다. `--gpt-model`이나 `gpt.model`로 쓸 수 있는 모델을 지정하세요. 쓸 수 있는 모델은 `~/.codex/models_cache.json`에서 확인할 수 있습니다. 이런 요청 오류(4xx)는 다시 시도하지 않고, 그 자문자만 빼고 계속합니다.
+
+`coder`의 다른 값(`model`·`permissionMode`·`sandbox`·`force` 등)은 카드 에이전트 옵션과 같은 뜻으로 코더 CLI에 넘어갑니다. 쓰기 권한이 없는 명령(예: Claude Code의 `acceptEdits`에서 테스트 실행)은 건너뛰고 보고에 남습니다.
 
 ## 저장 구조
 

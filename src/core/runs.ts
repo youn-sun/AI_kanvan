@@ -49,6 +49,8 @@ export interface RunRecord {
   /** 회차 시작 시점 카드의 statusVersion (K-3) */
   statusVersionAtStart: number;
   statusDetail?: string;
+  /** 지금 상태를 정한 이벤트의 출처. 다른 출처의 늦은 이벤트가 승인 대기를 풀지 않게 한다 */
+  statusSource?: EventSource;
   /** 사용자가 도구에서 직접 시작한 세션 (E-8) */
   external?: boolean;
   /** 자동 수정·재리뷰 반복 회차 (A-7) */
@@ -60,6 +62,8 @@ export const AGENT_EVENT_TYPES = [
   'run.started',
   'turn.started',
   'file.changed',
+  /** 파일을 고치지 않는 도구 사용(읽기·검색·명령 등). 작업 중이라는 신호로만 쓴다 */
+  'tool.used',
   'response.completed',
   'input.required',
   'run.ended',
@@ -69,9 +73,16 @@ export const AGENT_EVENT_TYPES = [
 ] as const;
 export type AgentEventType = (typeof AGENT_EVENT_TYPES)[number];
 
+export interface AgentUsage {
+  turnTokens?: number;
+  sessionTokens?: number;
+  sessionCostUsd?: number;
+}
+
 export interface AgentEventPayload {
   summary?: string;
   verification?: string;
+  usage?: AgentUsage;
   changes?: string[];
   error?: string;
   transcriptPath?: string;
@@ -99,15 +110,22 @@ export interface AgentEvent {
 
 export interface RunsState {
   runs: RunRecord[];
-  /** 처리한 eventId (H-1) */
+  /** 처리한 eventId (H-1). 실행 중 중복을 거르는 데만 쓰고 runs.json에는 쓰지 않는다(파일이 커지지 않게). */
   seenEventIds: string[];
+  /** 마지막으로 적용한 이벤트. runs.json에는 이것만 남기고, 불러올 때 events.jsonl에서 이 뒤의 이벤트만 다시 적용한다. */
+  lastEventId?: string;
+  /**
+   * 경계 줄이 events.jsonl에서 끝나는 바이트 위치. 같은 ID가 로그에 여러 번 있어도(A → B → A) 경계를 정확히 찾는다.
+   * 그 위치의 줄 ID가 lastEventId와 다르면(로그를 다시 썼는데 저장 전에 멈춘 경우 등) ID의 마지막 위치로 찾는다.
+   */
+  lastEventOffset?: number;
 }
 
 export const EMPTY_RUNS: RunsState = { runs: [], seenEventIds: [] };
-const SEEN_LIMIT = 20000;
+export const SEEN_LIMIT = 20000;
 
 export const TERMINAL: ReadonlySet<RunStatus> = new Set(['ended', 'stopped', 'error']);
-export const ACTIVE: ReadonlySet<RunStatus> = new Set(['running', 'stopping', 'input_required']);
+export const ACTIVE: ReadonlySet<RunStatus> = new Set(['running', 'stopping', 'input_required', 'idle']);
 const REOPEN: ReadonlySet<AgentEvent['type']> = new Set(['run.started', 'turn.started', 'input.required']);
 
 export type RunEffect =
@@ -133,16 +151,23 @@ export function resolveRun(state: RunsState, event: AgentEvent): RunRecord | und
   return candidates.sort(compareRunsByStart).at(-1);
 }
 
-function nextStatus(current: RunStatus, event: AgentEvent): RunStatus {
+/** 다시 일을 시작하면 "작업 중"으로 돌아오는 상태. 알 수 없음(이벤트가 끊김)도 새 이벤트가 오면 되살린다. */
+const RESUMABLE: ReadonlySet<RunStatus> = new Set(['waiting', 'input_required', 'idle', 'unknown']);
+
+/**
+ * 상태 규칙: 요청·도구 사용은 작업 중, 승인 요청은 승인 대기(input_required), 응답 끝(Stop)은 쉬는 중(idle).
+ * 승인 대기와 끝난 상태를 나눠서 보드가 "승인이 필요한지, 결과를 보면 되는지"를 구분해 보여 준다.
+ */
+function nextStatus(current: RunStatus, event: AgentEvent, statusSource?: EventSource): RunStatus {
   switch (event.type) {
     case 'run.started':
       return current === 'waiting' ? 'running' : current;
     case 'turn.started':
-      return current === 'input_required' || current === 'waiting' ? 'running' : current;
+      return RESUMABLE.has(current) ? 'running' : current;
     case 'input.required':
-      return current === 'running' ? 'input_required' : current;
+      return current === 'running' || current === 'idle' || current === 'unknown' ? 'input_required' : current;
     case 'response.completed':
-      return event.payload?.idle && current === 'running' ? 'input_required' : current;
+      return event.payload?.idle && (current === 'running' || current === 'input_required' || current === 'unknown') ? 'idle' : current;
     case 'run.ended':
       return current === 'stopping' ? 'stopped' : 'ended';
     case 'run.stopped':
@@ -152,18 +177,36 @@ function nextStatus(current: RunStatus, event: AgentEvent): RunStatus {
     case 'process.lost':
       return 'unknown';
     case 'file.changed':
+    case 'tool.used':
+      // 도구 사용(파일 수정·읽기 등)은 작업 중이다. 승인 뒤 다시 일하거나, 끊겼다던 세션이 살아 있던 경우다. 쉬는 중에는 바꾸지 않는다(늦게 온 이벤트일 수 있다).
+      // 승인 대기는 그 상태를 정한 출처의 이벤트로만 푼다(훅이 승인 대기를 알린 뒤 늦게 온 스트림 편집이 풀지 않게).
+      if (current === 'unknown') return 'running';
+      if (current === 'input_required') return !statusSource || statusSource === event.source ? 'running' : current;
       return current;
   }
+}
+
+/** 훅이 조용한 시간이 이보다 길면 작업 중인 회차를 "알 수 없음"으로 본다(중단·취소 때 훅이 안 오는 경우). */
+export const QUIET_LIMIT_MS = 15 * 60_000;
+
+/**
+ * 이벤트가 오래 없는 작업 중 회차. 보드가 띄워 프로세스가 살아 있는 회차는 뺀다(오래 걸리는 작업일 수 있다).
+ * 승인 대기·쉬는 중은 사람을 기다리는 정상 상태라 넣지 않는다.
+ */
+export function quietRuns(state: RunsState, now: number, isAlive: (run: RunRecord) => boolean, limitMs = QUIET_LIMIT_MS): RunRecord[] {
+  return state.runs.filter((r) => r.status === 'running' && now - Date.parse(r.lastSeenAt) > limitMs && !isAlive(r));
 }
 
 export function applyEvent(state: RunsState, event: AgentEvent): ApplyResult {
   // H-1: 같은 eventId는 한 번만 처리한다.
   if (state.seenEventIds.includes(event.eventId)) return { state, effects: [] };
   const seenEventIds = [...state.seenEventIds, event.eventId].slice(-SEEN_LIMIT);
+  const lastEventId = event.eventId;
   const run = resolveRun(state, event);
   // 보드 밖 세션은 끝난 뒤에도 다시 이어 쓰므로, 새 요청이 오면 새 회차로 기록하게 한다.
   const resumed = run?.external && !event.runId && TERMINAL.has(run.status) && REOPEN.has(event.type);
-  if (!run || resumed) return { state: { ...state, seenEventIds }, effects: [{ kind: 'unmatched', event }] };
+  // 경계 위치(바이트)는 이벤트를 로그에 덧붙인 쪽(RunService)이 채운다. 여기서는 예전 위치를 지운다.
+  if (!run || resumed) return { state: { ...state, seenEventIds, lastEventId, lastEventOffset: undefined }, effects: [{ kind: 'unmatched', event }] };
 
   const effects: RunEffect[] = [];
   const next: RunRecord = { ...run, lastSeenAt: maxIso(run.lastSeenAt, event.occurredAt) };
@@ -187,9 +230,14 @@ export function applyEvent(state: RunsState, event: AgentEvent): ApplyResult {
   if (!stale) {
     next.lastSeq = { ...run.lastSeq, [event.source]: event.seq };
     if (!TERMINAL.has(run.status)) {
-      const status = nextStatus(run.status, event);
+      let status = nextStatus(run.status, event, run.statusSource);
+      // 보드가 띄운 회차는 프로세스가 끝났으면 다시 요청을 받을 수 없다. 그 뒤에 온 Stop은 "쉬는 중"이 아니라 종료다.
+      if (status === 'idle' && !run.external && !run.process) status = 'ended';
       if (status !== run.status) {
         next.status = status;
+        next.statusSource = event.source;
+        // "알 수 없음"을 벗어나면 그때의 경고 문구(훅이 조용함 등)는 지운다.
+        if (run.status === 'unknown') delete next.statusDetail;
         if (TERMINAL.has(status)) {
           next.endedAt = event.occurredAt;
           effects.push({ kind: 'runFinished', cardId: run.cardId, runId: run.runId });
@@ -200,7 +248,7 @@ export function applyEvent(state: RunsState, event: AgentEvent): ApplyResult {
   }
 
   const runs = state.runs.map((r) => (r === run ? next : r));
-  return { state: { runs, seenEventIds }, effects, changed: next };
+  return { state: { runs, seenEventIds, lastEventId, lastEventOffset: undefined }, effects, changed: next };
 }
 
 /** H-5: 이벤트 로그를 처음부터 다시 적용한다. */

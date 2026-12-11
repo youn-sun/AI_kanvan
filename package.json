@@ -16,6 +16,9 @@
   "activationEvents": [
     "workspaceContains:.agent-board",
     "onCommand:agentBoard.linkSession",
+    "onCommand:agentBoard.openChat",
+    "onCommand:agentBoard.chatModel",
+    "onCommand:agentBoard.addSelectionToChat",
     "onUri"
   ],
   "contributes": {
@@ -46,8 +49,33 @@
         "category": "Agent Board"
       },
       {
+        "command": "agentBoard.uninstallHooks",
+        "title": "%command.uninstallHooks%",
+        "category": "Agent Board"
+      },
+      {
         "command": "agentBoard.detectTools",
         "title": "%command.detectTools%",
+        "category": "Agent Board"
+      },
+      {
+        "command": "agentBoard.openChat",
+        "title": "%command.openChat%",
+        "category": "Agent Board"
+      },
+      {
+        "command": "agentBoard.chatModel",
+        "title": "%command.chatModel%",
+        "category": "Agent Board"
+      },
+      {
+        "command": "agentBoard.addSelectionToChat",
+        "title": "%command.addSelectionToChat%",
+        "category": "Agent Board"
+      },
+      {
+        "command": "agentBoard.orchestrate",
+        "title": "%command.orchestrate%",
         "category": "Agent Board"
       },
       {
@@ -56,6 +84,15 @@
         "category": "Agent Board"
       }
     ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "agentBoard.addSelectionToChat",
+          "when": "resourceScheme == file",
+          "group": "9_agentBoard"
+        }
+      ]
+    },
     "configuration": {
       "title": "Agent Board",
       "properties": {
@@ -76,10 +113,32 @@
           },
           "additionalProperties": false
         },
+        "agentBoard.cursorAcp": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.cursorAcp%"
+        },
         "agentBoard.autoCreateCards": {
           "type": "boolean",
           "default": true,
           "description": "%config.autoCreateCards%"
+        },
+        "agentBoard.chatModels": {
+          "type": "object",
+          "default": {},
+          "description": "%config.chatModels%",
+          "properties": {
+            "claude": {
+              "type": "string"
+            },
+            "codex": {
+              "type": "string"
+            },
+            "cursor": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
         },
         "agentBoard.matcherTool": {
           "type": "string",
@@ -102,6 +161,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p src/webview",
     "lint": "eslint src test",
     "test": "vitest run",
+    "orchestra": "node dist/orchestra.js",
     "package": "npm run build -- --production && vsce package --no-dependencies --allow-missing-repository --skip-license --no-rewrite-relative-links",
     "test:smoke": "npm run build && vitest run --config vitest.smoke.config.mts",
     "test:integration": "npm run build && node test/integration/runTest.mjs"

@@ -32,6 +32,15 @@ const contexts = await Promise.all([
     format: 'cjs',
     target: 'node18',
   }),
+  // GPT·Cursor 자문 → 코딩 오케스트레이션 CLI
+  esbuild.context({
+    ...common,
+    entryPoints: ['src/orchestra/cli.ts'],
+    outfile: 'dist/orchestra.js',
+    platform: 'node',
+    format: 'cjs',
+    target: 'node20',
+  }),
   esbuild.context({
     ...common,
     entryPoints: ['src/webview/main.tsx'],
@@ -41,10 +50,20 @@ const contexts = await Promise.all([
     target: 'es2022',
     define: { 'process.env.NODE_ENV': production ? '"production"' : '"development"' },
   }),
+  // Claude Code·Codex·Cursor 공용 채팅 화면
+  esbuild.context({
+    ...common,
+    entryPoints: ['src/webview/chat/main.tsx'],
+    outfile: 'dist/chat.js',
+    platform: 'browser',
+    format: 'iife',
+    target: 'es2022',
+    define: { 'process.env.NODE_ENV': production ? '"production"' : '"development"' },
+  }),
 ]);
 
 if (watch) {
-  // 세 번들을 모두 빌드한 뒤 한 줄로 알린다. F5 실행 전 작업(.vscode/tasks.json)이 이 줄을 기다린다.
+  // 모든 번들을 모두 빌드한 뒤 한 줄로 알린다. F5 실행 전 작업(.vscode/tasks.json)이 이 줄을 기다린다.
   await Promise.all(contexts.map((ctx) => ctx.rebuild().catch(() => undefined)));
   console.log('[watch] initial build finished');
   await Promise.all(contexts.map((ctx) => ctx.watch()));

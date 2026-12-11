@@ -18,7 +18,7 @@ export interface RunsBridge {
   hookToolList(): ToolId[];
   cardSessions(cardId: string): CardSession[];
   cardActivity(cardId: string): CardActivity | undefined;
-  runs(cardId: string): Promise<{ runs: RunView[]; sessions: Partial<Record<Role, string>> }>;
+  runs(cardId: string): Promise<{ runs: RunView[]; sessions: Partial<Record<Role, string>>; sessionTools?: Partial<Record<Role, ToolId>> }>;
   /** 실행 관련 웹뷰 메시지를 처리한다. 처리하지 않으면 false. */
   handle(msg: ToExtension): Promise<boolean>;
   /** 보드를 다시 읽기 전에 호출된다 (Hook inbox 처리 등). */

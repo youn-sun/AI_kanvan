@@ -270,6 +270,7 @@ button .icon { margin-right: 4px; }
 .status-icon.s-done { color: var(--c-done); }
 .run-icon { color: var(--muted); }
 .run-icon.r-running { color: var(--c-running); }
+.run-icon.r-idle { color: var(--ok); }
 .run-icon.r-input_required { color: var(--c-attention); }
 .run-icon.r-stopping { color: var(--c-progress); }
 .run-icon.r-ended { color: var(--ok); }

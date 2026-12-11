@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { ToolId } from '../core/types';
 import { RunService, type MatcherTool } from '../runner/runService';
@@ -6,6 +8,7 @@ import { BoardRepository } from '../storage/repository';
 import { toLocale, translate } from '../shared/i18n';
 import { BoardController } from './boardController';
 import { CanvasController } from './canvasController';
+import { ChatPanel } from './chatPanel';
 import { JiraController } from './jiraController';
 
 let controller: BoardController | undefined;
@@ -21,6 +24,50 @@ export function activate(context: vscode.ExtensionContext): { controller?: Board
     if (!controller) void vscode.window.showWarningMessage(translate(locale, 'board.noWorkspace'));
     return controller;
   };
+
+  let chat: ChatPanel | undefined;
+  /** "새 채팅"으로 연 창들. 창마다 대화 파일과 에이전트 세션이 따로다. 닫으면 정리한다. */
+  const extraChats = new Set<ChatPanel>();
+  let chatCount = 1;
+  context.subscriptions.push({
+    dispose: () => {
+      chat?.dispose();
+      for (const c of extraChats) c.dispose();
+    },
+  });
+  const chatDeps = (r: string) => ({
+    context,
+    root: r,
+    locale,
+    toolPaths: toolPathsSetting,
+    models: () => vscode.workspace.getConfiguration('agentBoard').get<Partial<Record<ToolId, string>>>('chatModels') ?? {},
+    cursorAcp: () => vscode.workspace.getConfiguration('agentBoard').get<boolean>('cursorAcp') ?? true,
+    newChat: () => void openNewChat(),
+  });
+  // 지금 창은 그대로 두고 빈 대화로 새 창을 연다.
+  const openNewChat = async (): Promise<void> => {
+    if (!root) return;
+    const n = ++chatCount;
+    // 시각만 쓰면 같은 밀리초에 연 두 창이 한 파일을 덮어쓴다. 무작위 ID를 붙인다.
+    const id = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+    const panel: ChatPanel = new ChatPanel({
+      ...chatDeps(root),
+      roomFile: path.join(root, '.agent-board', 'local', 'chat', `room-${id}.json`),
+      title: `AI Chat ${n}`,
+      onClosed: () => {
+        extraChats.delete(panel);
+        panel.dispose();
+      },
+    });
+    extraChats.add(panel);
+    await panel.open();
+  };
+  const chatPanel = (): ChatPanel | undefined => {
+    if (!root) return void vscode.window.showWarningMessage(translate(locale, 'board.noWorkspace'));
+    chat ??= new ChatPanel(chatDeps(root));
+    return chat;
+  };
+  const toolPathsSetting = () => vscode.workspace.getConfiguration('agentBoard').get<Partial<Record<ToolId, string>>>('toolPaths') ?? {};
 
   if (root) {
     const repo = new BoardRepository(root, locale);
@@ -91,6 +138,47 @@ export function activate(context: vscode.ExtensionContext): { controller?: Board
       if (!requireController() || !runService) return;
       await ready;
       await runService.installHooksCommand();
+    }),
+    // 훅 끄기: 도구 설정에서 보드 훅만 뺀다.
+    vscode.commands.registerCommand('agentBoard.uninstallHooks', async () => {
+      if (!requireController() || !runService) return;
+      await ready;
+      await runService.uninstallHooksCommand();
+    }),
+    // Claude Code·Codex·Cursor 공용 채팅. @멘션이나 아래 선택으로 보낼 에이전트를 고른다.
+    vscode.commands.registerCommand('agentBoard.openChat', async () => {
+      await chatPanel()?.open();
+    }),
+    // 채팅 에이전트의 모델(Fable·Opus·GPT 등)을 팔레트에서 고른다.
+    vscode.commands.registerCommand('agentBoard.chatModel', async () => {
+      await chatPanel()?.pickModel();
+    }),
+    // 편집기 선택 영역(없으면 파일)을 채팅 입력창에 `path#L10-20` 참조로 넣는다.
+    vscode.commands.registerCommand('agentBoard.addSelectionToChat', async () => {
+      await chatPanel()?.addSelectionToChat();
+    }),
+    // GPT·Cursor 자문 → 코딩 오케스트레이션. 진행을 보고 Ctrl+C로 멈출 수 있게 터미널에서 CLI를 실행한다.
+    vscode.commands.registerCommand('agentBoard.orchestrate', async () => {
+      const c = requireController();
+      if (!c || !root) return;
+      const request = await vscode.window.showInputBox({ prompt: translate(locale, 'msg.orchestraRequest'), ignoreFocusOut: true });
+      if (!request?.trim()) return;
+      await ready;
+      await c.reload();
+      const none = { label: translate(locale, 'msg.orchestraNoCard'), description: '' };
+      const cards = c.loadedCards.filter((v) => v.card).map((v) => ({ label: v.dir, description: v.card!.title }));
+      const pick = cards.length ? await vscode.window.showQuickPick([none, ...cards], { placeHolder: translate(locale, 'msg.orchestraCard') }) : none;
+      if (!pick) return;
+      const args = [context.asAbsolutePath('dist/orchestra.js'), '--cwd', root, ...(pick === none ? [] : ['--card', pick.label]), request.trim()];
+      const terminal = vscode.window.createTerminal({
+        name: 'Agent Board Orchestra',
+        cwd: root,
+        // 확장 호스트의 Electron을 Node로 실행한다. PATH에 node가 없어도 된다.
+        shellPath: process.execPath,
+        shellArgs: args,
+        env: { ELECTRON_RUN_AS_NODE: '1', AGENT_BOARD_TOOL_PATHS: JSON.stringify(toolPathsSetting()) },
+      });
+      terminal.show();
     }),
     vscode.commands.registerCommand('agentBoard.detectTools', async () => {
       if (!requireController() || !runService) return;
