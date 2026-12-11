@@ -13,7 +13,7 @@
   "config.matcherTool": "CLI used to decide which card a request belongs to. auto: Claude Code, then Codex, then Cursor. none: keyword matching only.",
   "command.openSettings": "Open Settings",
   "command.orchestrate": "Run GPT·Cursor → Coding Orchestra",
-  "command.openChat": "Open AI Chat (Claude Code · Codex · Cursor)",
+  "command.openChat": "Open AI Chat (Claude · Codex · Cursor)",
   "command.chatModel": "Choose AI Chat Model (Fable · Opus · GPT …)",
   "command.addSelectionToChat": "Add Selection to AI Chat",
   "config.chatModels": "Models for the AI chat on this machine, e.g. { \"codex\": \"gpt-6-sol\" }. Empty: each CLI's default (or .agent-board/orchestra.json)."
