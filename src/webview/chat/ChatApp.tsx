@@ -70,6 +70,25 @@ function buttonClass(kind: string): string {
   return 'btn btn-danger';
 }
 
+/** 8단계: 이 메시지가 채팅 밖 세션으로 보낸 메시지함 줄의 상태 */
+function MailStatus({ m, locale }: { m: ChatMessage; locale: Locale }) {
+  if (!m.mail?.length) return null;
+  const key = { pending: 'chat.mailPending', delivered: 'chat.mailDelivered', failed: 'chat.mailFailed' } as const;
+  return (
+    <div className="mail-status">
+      {m.mail.map((x, i) => (
+        <div key={i} className="mail-line">
+          <span className={`badge mail-${x.status}`} title={x.error}>
+            {translate(locale, key[x.status], { agent: AGENT_NAMES[x.to], card: x.card })}
+            {x.role && (x.role === 'implementer' || x.role === 'reviewer') && ` · ${translate(locale, `role.${x.role}`)}`}
+          </span>
+          <span className="mail-text">{x.text}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** 에이전트의 실행 권한 요청. 사람이 고를 때까지 에이전트는 기다린다 */
 function PermissionCard({
   reply,
@@ -298,6 +317,7 @@ function Message({
           {withoutImageMarkdown(m.text) && <Highlighted text={withoutImageMarkdown(m.text)} />}
           <Thumbnails text={m.text} imageBase={imageBase} />
         </div>
+        <MailStatus m={m} locale={locale} />
       </div>
     );
   }
@@ -383,6 +403,7 @@ function Message({
         </div>
       )}
       {m.permission && <PermissionCard reply={m.id} permission={m.permission} t={t} onAnswer={onAnswer} />}
+      <MailStatus m={m} locale={locale} />
       {m.worktreeApply && (
         <div className="permission" role="group" aria-label={t('chat.worktreeConflict')}>
           <div className="permission-head">

@@ -11,7 +11,7 @@ import { TOOL_IDS, type ToolId } from '../core/types';
 import { AcpAgent, AcpHost } from '../orchestra/acp';
 import { CliAgent } from '../orchestra/agents';
 import { ChatRoom, ChatWorkspace } from '../orchestra/chat';
-import { inboxTarget, inboxText, parseInbox, type InboxDirective } from '../orchestra/inbox';
+import { inboxTarget, inboxText, type InboxDirective } from '../orchestra/inbox';
 import { CodexChatAgent } from '../orchestra/codexChat';
 import { loadConfig } from '../orchestra/config';
 import { listModels } from '../orchestra/models';
@@ -22,6 +22,7 @@ import { changesSince, restore, snapshot } from '../runner/checkpoint';
 import { applyChanges, chatWorktreePath, collectChanges, prepareWorktree, repoTop, withRootLock } from '../runner/chatWorktree';
 import { git, isTracked } from '../runner/git';
 import { resumeInTerminal } from '../runner/openSession';
+import { AgentMail } from '../runner/agentMail';
 import { outboxFile } from '../runner/outbox';
 import { RunStore } from '../runner/runStore';
 import { findBinary } from '../runner/tools';
@@ -146,6 +147,7 @@ export class ChatPanel implements vscode.Disposable {
     this.room?.stop();
     if (this.room) this.workspace.rooms.delete(this.room);
     this.closeAcp();
+    this.agentMail?.close();
     this.chatDiff?.dispose();
     this.panel?.dispose();
     this.editorWatch.dispose();
@@ -472,6 +474,8 @@ export class ChatPanel implements vscode.Disposable {
             }
           },
         },
+        // 8단계: `@claude inbox TASK-3: …` → 그 카드에 연결된 그 에이전트의 세션에 Hook outbox로 한 번만 전달한다.
+        mail: (d, from) => this.deliverMail(d, from),
         onChange: () => this.post(),
       });
       await room.load();
@@ -547,6 +551,26 @@ export class ChatPanel implements vscode.Disposable {
    */
   private readonly acps = new Map<string, { binary: string; host: AcpHost }>();
 
+  /** 8단계 메시지함(board.db의 mail 표). 처음 쓸 때 연다 */
+  private agentMail?: AgentMail;
+
+  /**
+   * 메시지함 한 통을 그 카드에 연결된 그 에이전트의 세션(구현자 → 리뷰어 순)에 한 번만 전달한다.
+   * board.db의 mail 표에 남기고 Hook outbox로 넣는다. 받은 역할을 돌려줘 채팅에 어디로 갔는지 보이게 한다.
+   */
+  private async deliverMail(d: InboxDirective, from: 'user' | ChatAgentId): Promise<{ status: 'delivered' | 'pending' | 'failed'; error?: string; role?: string }> {
+    const store = new RunStore(path.join(this.d.root, '.agent-board', 'local'));
+    const bindings = await store.loadSessions().catch(() => ({}) as Awaited<ReturnType<RunStore['loadSessions']>>);
+    const target = inboxTarget(bindings, d);
+    if (!target) return { status: 'failed', error: translate(this.d.locale, 'chat.mailNoSession', { card: d.cardId, agent: AGENT_NAMES[d.agent] }) };
+    const role = Object.entries(bindings[d.cardId] ?? {}).find(([, b]) => b === target)?.[0];
+    if (!AgentMail.available()) return { status: 'failed', error: translate(this.d.locale, 'chat.mailUnavailable') };
+    this.agentMail ??= new AgentMail(store.localDir);
+    const id = await this.agentMail.enqueue({ tool: target.tool, sessionId: target.sessionId, text: inboxText(d, from === 'user' ? 'user' : AGENT_NAMES[from]), from });
+    const status = await this.agentMail.deliver(id, (tool, sessionId, text, mailId) => store.pushOutbox(tool, sessionId, text, mailId));
+    return { status: status === 'delivered' ? 'delivered' : 'pending', ...(role ? { role } : {}) };
+  }
+
   private closeAcp(): void {
     for (const a of this.acps.values()) a.host.dispose();
     this.acps.clear();
@@ -563,22 +587,6 @@ export class ChatPanel implements vscode.Disposable {
   }
 
   /** 이 창의 채팅방 이름(worktree 경로에 쓴다). 기본 채팅은 main, 새 채팅 창은 대화 파일 이름 */
-  /** inbox 줄을 카드에 연결된 세션의 outbox에 넣는다. 세션이 다음 Hook 때 한 번 받는다 */
-  private async deliverInbox(directives: InboxDirective[]): Promise<void> {
-    const store = new RunStore(path.join(this.d.root, '.agent-board', 'local'));
-    const bindings = await store.loadSessions().catch(() => ({}));
-    for (const d of directives) {
-      const target = inboxTarget(bindings, d);
-      const params = { agent: AGENT_NAMES[d.agent], card: d.cardId };
-      if (!target) {
-        void vscode.window.showWarningMessage(translate(this.d.locale, 'chat.inboxNoSession', params));
-        continue;
-      }
-      await store.pushOutbox(target.tool, target.sessionId, inboxText(d));
-      void vscode.window.showInformationMessage(translate(this.d.locale, 'chat.inboxSent', params));
-    }
-  }
-
   private repoInfo?: Promise<{ top: string; prefix: string }>;
   /** 작업 폴더가 들어 있는 Git 저장소의 최상위와 하위 위치(한 번만 묻는다) */
   private repo(): Promise<{ top: string; prefix: string }> {
@@ -732,12 +740,8 @@ export class ChatPanel implements vscode.Disposable {
           });
           return;
         }
-        {
-          // `@claude inbox TASK-5: …` 줄은 채팅 밖(그 카드에 연결된 세션)으로 보내고, 나머지만 채팅에 보낸다.
-          const { directives, rest } = parseInbox(msg.text);
-          if (directives.length) await this.deliverInbox(directives);
-          if (rest) room.send(directives.length ? rest : msg.text, msg.agent);
-        }
+        // `@claude inbox TASK-5: …` 줄은 room.send가 나눠, 채팅 밖 세션으로 한 번만 보내고(board.db mail) 상태를 남긴다.
+        room.send(msg.text, msg.agent);
         break;
       case 'select':
         room.setSelected(msg.agent);

@@ -11,6 +11,7 @@ import { lineActivity } from './activity';
 import { AbortedError, type Agent, type PermissionRequest } from './agents';
 import { commandFromTitle, isReadOnlyCommand } from './safeCommand';
 import { LiveSession, feedbackText, isLgtm, pickReviewer, reviewPrompt, type LiveReviewHooks } from './liveReview';
+import { parseInbox, type InboxDirective } from './inbox';
 
 export {
   AGENT_NAMES,
@@ -199,6 +200,11 @@ export interface ChatRoomOptions {
   beforeStart?: () => Promise<void>;
   /** 실시간 리뷰에 쓸 diff·피드백 전달. 없으면 실시간 리뷰를 하지 않는다 */
   liveReview?: LiveReviewHooks;
+  /**
+   * 8단계: 메시지함 한 통을 채팅 밖 세션(그 카드에 연결된 그 에이전트의 세션)에 전달한다.
+   * 없으면 메시지함 줄은 전달하지 않고 실패로 표시한다. from은 보낸 쪽(사용자 또는 답한 채팅 에이전트)
+   */
+  mail?: (req: InboxDirective, from: 'user' | ChatAgentId) => Promise<{ status: 'delivered' | 'pending' | 'failed'; error?: string; role?: string }>;
 }
 
 /**
@@ -457,10 +463,22 @@ export class ChatRoom {
   send(text: string, fallback?: ChatAgentId): ChatMessage | undefined {
     const body = text.trim();
     if (!body) return undefined;
-    const mentioned = parseMentions(body);
+    // 메시지함 줄(`@claude inbox TASK-3: …`)은 채팅 밖 세션으로만 보낸다. 채팅 에이전트에게는 나머지 글만 간다
+    // (같은 내용이 채팅 프롬프트와 outbox 두 길로 가지 않게). 나머지 글이 없으면 채팅의 에이전트는 부르지 않는다.
+    const { directives, rest } = parseInbox(body);
+    if (directives.length && !rest) {
+      const user: ChatMessage = { id: randomUUID(), at: new Date().toISOString(), from: 'user', text: '', to: [] };
+      this.state.messages.push(user);
+      this.sendMail(user, directives, 'user');
+      this.changed();
+      return user;
+    }
+    const chatText = directives.length ? rest : body;
+    const mentioned = parseMentions(chatText);
     const to = mentioned.length ? mentioned : [fallback ?? this.state.selected];
-    const user: ChatMessage = { id: randomUUID(), at: new Date().toISOString(), from: 'user', text: body, to };
+    const user: ChatMessage = { id: randomUUID(), at: new Date().toISOString(), from: 'user', text: chatText, to };
     this.state.messages.push(user);
+    if (directives.length) this.sendMail(user, directives, 'user');
     // 동시 실행은 @all(모두)일 때만 한다. "@claude 구현하고 @codex 리뷰해"처럼 따로 부르면 보통 순서가 있으므로
     // 적은 순서대로 처리해 뒤 에이전트가 앞의 답을 보게 한다.
     // 새 메시지는 다른 에이전트가 일하는 중이어도 바로 시작한다(새 일을 맡기는 경우가 많아서). 같은 에이전트에게 보낸 요청만 차례를 기다린다.
@@ -499,6 +517,7 @@ export class ChatRoom {
   private async handoff(id: ChatAgentId, reply: ChatMessage, root: ChatMessage): Promise<void> {
     if (isLgtm(reply.text)) return;
     const allowedTargets = handoffTargets(root);
+    // 메시지함 줄(`@claude inbox TASK-3: …`)은 answer에서 본문에서 빼 채팅 밖 세션으로 보냈다. 넘김이 아니다.
     const wanted = handoffMentions(reply.text).filter((t) => t !== id && allowedTargets.includes(t));
     if (!wanted.length) return;
     // 같은 요청으로 아직 시작하지 않은 답이 있는 에이전트에게는 다시 넣지 않는다. 차례가 오면 이 답을 보고 실행된다.
@@ -725,8 +744,11 @@ export class ChatRoom {
     Object.assign(reply, { status: 'running', at: new Date().toISOString(), ...(this.state.allowEdits ? {} : { plan: {} }) });
     this.changed();
     try {
-      const text = await this.ask(id, request, reply, root, controller.signal, true);
-      Object.assign(reply, { status: 'done', text });
+      const answered = await this.ask(id, request, reply, root, controller.signal, true);
+      // 답의 메시지함 줄은 본문에서 빼고(다음 채팅 프롬프트에 다시 들어가지 않게) 카드 세션으로 보낸다.
+      const { directives, rest } = parseInbox(answered);
+      Object.assign(reply, { status: 'done', text: directives.length ? rest : answered });
+      if (directives.length) this.sendMail(reply, directives, id);
       // 이 답이 넘겨받은 일이었다면 끝난 지금 기록한다. 그다음 이 답의 넘김을 본다.
       this.settleHandoff(reply);
       await this.handoff(id, reply, root);
@@ -866,6 +888,22 @@ export class ChatRoom {
       reply.error = `${reply.error ? `${reply.error}\n` : ''}Could not bring the agent's changes back: ${(err as Error).message}`;
     }
     this.changed();
+  }
+
+  /** 메시지함 줄을 하나씩 보내고 결과를 그 메시지에 남긴다. 보내는 동안 채팅은 기다리지 않는다 */
+  private sendMail(msg: ChatMessage, directives: InboxDirective[], from: 'user' | ChatAgentId): void {
+    const entry = (d: InboxDirective) => ({ to: d.agent, card: d.cardId, text: d.message });
+    msg.mail = directives.map((d) => ({ ...entry(d), status: 'pending' as const }));
+    const send = async () => {
+      for (const [i, d] of directives.entries()) {
+        const res: { status: 'delivered' | 'pending' | 'failed'; error?: string; role?: string } = this.o.mail
+          ? await this.o.mail(d, from).catch((err: Error) => ({ status: 'failed' as const, error: err.message }))
+          : { status: 'failed', error: 'Messages are not available here' };
+        msg.mail![i] = { ...entry(d), status: res.status, ...(res.role ? { role: res.role } : {}), ...(res.error ? { error: res.error } : {}) };
+        this.changed();
+      }
+    };
+    this.track(send());
   }
 
   /** 멈춘 반영을 사람이 정한다: 덮어써서 적용하거나 버린다 */

@@ -190,17 +190,26 @@ export class RunStore {
     return path.join(this.localDir, 'outbox');
   }
 
-  /** 다음 Hook 실행 때 세션에 전달할 알림을 쌓는다 (E-12). */
-  async pushOutbox(tool: ToolId, sessionId: string, message: string): Promise<void> {
+  /**
+   * 다음 Hook 실행 때 세션에 전달할 알림을 쌓는다 (E-12).
+   * id를 주면 outbox에 함께 적고, 같은 id가 아직 outbox에 있으면 다시 쓰지 않는다(메시지함을 다시 맡은 창이 같은 글을 두 번 넣지 않게).
+   * 돌려주는 값: 새로 썼으면 true, 이미 있어서 건너뛰었으면 false.
+   */
+  async pushOutbox(tool: ToolId, sessionId: string, message: string, id?: string): Promise<boolean> {
     const file = outboxFile(this.outboxDir, tool, sessionId);
     const text = await readTextIfExists(file);
     let messages: string[] = [];
+    let ids: string[] = [];
     try {
-      messages = text ? (JSON.parse(text) as { messages: string[] }).messages : [];
+      const parsed = text ? (JSON.parse(text) as { messages: string[]; ids?: string[] }) : undefined;
+      messages = parsed?.messages ?? [];
+      ids = parsed?.ids ?? [];
     } catch {
       messages = [];
     }
-    await writeFileAtomic(file, toJson({ messages: [...messages, message] }));
+    if (id && ids.includes(id)) return false;
+    await writeFileAtomic(file, toJson({ messages: [...messages, message], ...(id || ids.length ? { ids: id ? [...ids, id] : ids } : {}) }));
+    return true;
   }
 
   get inboxDir(): string {

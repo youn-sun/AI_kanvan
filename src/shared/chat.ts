@@ -42,6 +42,8 @@ export interface ChatMessage {
    * 사람이 덮어써서 적용하거나 버린다. base·tree는 git tree 해시다
    */
   worktreeApply?: { base: string; tree: string; files: string[]; conflicts: string[] };
+  /** 8단계: 이 메시지의 메시지함 줄(`@claude inbox TASK-3: …`)과 전달 상태. 채팅 밖 세션의 Hook outbox로 간다 */
+  mail?: { to: ChatAgentId; card: string; text: string; status: 'pending' | 'delivered' | 'failed'; role?: string; error?: string }[];
   /** 에이전트가 도구 실행 권한을 묻는 중(ACP). 채팅에서 선택지로 답한다 */
   permission?: {
     id: string;
