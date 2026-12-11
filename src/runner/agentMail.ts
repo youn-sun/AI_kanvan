@@ -5,8 +5,8 @@
 // - 한 번만 전달: pending인 행을 sending으로 바꾼 창만 outbox에 쓰고, 쓴 뒤 delivered로 바꾼다.
 //   outbox 쓰기에 실패하면 pending으로 되돌린다. 다른 창은 sending·delivered 행을 다시 쓰지 않는다.
 // - sending으로 바꾼 뒤 창이 죽으면 그 행은 멈춘다. 오래(STALE_SENDING_MS) sending인 행은 다시 맡을 수 있다.
-//   죽은 창이 outbox에 이미 썼다면 push가 행 id로 알아보고 다시 쓰지 않는다(outbox에 id를 함께 적는다).
-//   단, 그사이 Hook이 outbox를 이미 가져갔다면 id도 함께 지워져 한 번 더 들어갈 수 있다(쓰기와 delivered 기록 사이에 창이 죽은 경우만).
+//   죽은 창이 outbox에 이미 썼다면 push가 행 id로 알아보고 다시 쓰지 않는다. 아직 outbox에 있으면 그 파일 이름으로,
+//   Hook이 이미 가져갔으면 Hook이 남긴 taken/<id>로 안다(outbox.ts). 다시 보내기는 채팅을 열 때 한다(chatPanel.retryMail).
 // 채팅 프롬프트에는 이 글을 붙이지 않는다(같은 내용이 두 통로로 두 번 가지 않게).
 
 import { randomUUID } from 'node:crypto';
@@ -34,6 +34,7 @@ export interface MailRow {
 interface Statement {
   run(...params: unknown[]): { changes: number | bigint };
   get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
 }
 interface Database {
   exec(sql: string): void;
@@ -111,6 +112,16 @@ export class AgentMail {
     }
     db.prepare("UPDATE mail SET status = 'delivered', error = NULL, updated_at = ? WHERE id = ? AND status = 'sending'").run(iso(), id);
     return 'delivered';
+  }
+
+  /** 다시 보낼 행: pending, 또는 맡은 창이 죽어 오래 멈춘 sending. 오래된 것부터 */
+  async unfinished(now = () => Date.now()): Promise<string[]> {
+    const db = await this.open();
+    const stale = new Date(now() - STALE_SENDING_MS).toISOString();
+    const rows = db
+      .prepare("SELECT id FROM mail WHERE status = 'pending' OR (status = 'sending' AND updated_at < ?) ORDER BY created_at")
+      .all(stale) as { id: string }[];
+    return rows.map((r) => r.id);
   }
 
   async get(id: string): Promise<MailRow | undefined> {

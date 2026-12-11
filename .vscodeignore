@@ -1,5 +1,6 @@
 **
 !dist/**
+!bin/**
 !docs/canvas-guide.md
 !package.json
 !package.nls*.json

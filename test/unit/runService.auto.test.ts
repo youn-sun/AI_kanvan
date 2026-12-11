@@ -3,6 +3,7 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readOutbox } from '../../src/runner/outbox';
 import { RunService } from '../../src/runner/runService';
 import { RunStore } from '../../src/runner/runStore';
 import { stub } from '../stubs/vscode';
@@ -26,8 +27,8 @@ describe('auto card creation and linking (E-9 ~ E-12)', () => {
     { hook_event_name: 'UserPromptSubmit', session_id: id, cwd, prompt },
   ];
   const outbox = async (id: string) => {
-    const text = await fs.readFile(path.join(store.outboxDir, `claude-${id}.json`), 'utf8').catch(() => undefined);
-    return text ? (JSON.parse(text) as { messages: string[] }).messages.join('\n') : undefined;
+    const messages = await readOutbox(store.outboxDir, 'claude', id);
+    return messages.length ? messages.join('\n') : undefined;
   };
   const classify = (v: unknown) => fs.writeFile(path.join(state, 'classify.json'), JSON.stringify(v));
 

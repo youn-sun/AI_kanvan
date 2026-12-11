@@ -7,7 +7,7 @@ import { ChatRoom, type ChatAgentId } from '../../src/orchestra/chat';
 import { parseInbox, type InboxDirective } from '../../src/orchestra/inbox';
 import type { ToolId } from '../../src/core/types';
 import { AgentMail, STALE_SENDING_MS } from '../../src/runner/agentMail';
-import { outboxFile } from '../../src/runner/outbox';
+import { forgetTaken, takeOutboxSync } from '../../src/runner/outbox';
 import { RunStore } from '../../src/runner/runStore';
 
 let tmp: string;
@@ -98,9 +98,44 @@ describe('agent mail delivery', () => {
     });
     await claimed;
     expect(await box().deliver(id, push, () => Date.now() + STALE_SENDING_MS + 1000)).toBe('delivered');
-    const file = JSON.parse(await fs.readFile(outboxFile(store.outboxDir, 'claude', 'S4'), 'utf8')) as { messages: string[]; ids: string[] };
-    expect(file.messages).toEqual(['한 번만']);
-    expect(file.ids).toEqual([id]);
+    expect(takeOutboxSync(store.outboxDir, 'claude', 'S4')).toEqual(['한 번만']);
+  });
+
+  it('does not send it again when the hook already took it before the window died', async () => {
+    const store = new RunStore(tmp);
+    const a = box();
+    const id = await a.enqueue({ tool: 'claude', sessionId: 'S5', text: '한 번만', from: 'user' });
+    const push = (tool: ToolId, sid: string, text: string, mailId: string) => store.pushOutbox(tool, sid, text, mailId);
+    let started!: () => void;
+    const claimed = new Promise<void>((r) => (started = r));
+    void a.deliver(id, async (tool, sid, text, mailId) => {
+      await push(tool, sid, text, mailId);
+      started();
+      return new Promise<void>(() => undefined);
+    });
+    await claimed;
+    // 세션의 Hook이 먼저 가져갔다.
+    expect(takeOutboxSync(store.outboxDir, 'claude', 'S5')).toEqual(['한 번만']);
+    // 다시 보내기: 멈춘 행을 찾아 맡지만, 이미 가져간 메시지라 outbox에 다시 쓰지 않는다.
+    const later = () => Date.now() + STALE_SENDING_MS + 1000;
+    const b = box();
+    expect(await b.unfinished(later)).toEqual([id]);
+    expect(await b.deliver(id, push, later)).toBe('delivered');
+    expect(takeOutboxSync(store.outboxDir, 'claude', 'S5')).toEqual([]);
+    expect(await b.unfinished(later)).toEqual([]);
+    // 전달이 끝난 메시지의 taken 기록은 지운다.
+    await forgetTaken(store.outboxDir, async (x) => (await b.get(x))?.status !== 'delivered');
+    expect(await fs.readdir(path.join(store.outboxDir, 'taken'))).toEqual([]);
+  });
+
+  it('retries a message whose outbox write failed', async () => {
+    const store = new RunStore(tmp);
+    const a = box();
+    const id = await a.enqueue({ tool: 'codex', sessionId: 'S6', text: '다시', from: 'user' });
+    await expect(a.deliver(id, async () => Promise.reject(new Error('disk full')))).rejects.toThrow();
+    expect(await a.unfinished()).toEqual([id]);
+    expect(await a.deliver(id, (t, s, text, m) => store.pushOutbox(t, s, text, m))).toBe('delivered');
+    expect(takeOutboxSync(store.outboxDir, 'codex', 'S6')).toEqual(['다시']);
   });
 });
 

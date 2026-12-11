@@ -7,7 +7,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { outboxFile } from '../runner/outbox';
+import { takeOutboxSync } from '../runner/outbox';
 import { ASK_ENV, ASK_WAIT_MS, GUARD_ENV, answerFile, guardDecision, isRiskyCommand, permissionDecision, permissionTitle, requestFile, type AskTool } from '../runner/permissionAsk';
 
 const [tool, inbox] = process.argv.slice(2);
@@ -28,14 +28,7 @@ function deliver(input: Record<string, unknown>): void {
   const event = String(input.hook_event_name ?? '');
   const sessionId = sessionIdOf(input);
   if (!tool || !sessionId || !CONTEXT_EVENTS[tool]?.includes(event)) return;
-  const file = outboxFile(path.join(path.dirname(inbox!), 'outbox'), tool, sessionId);
-  let messages: string[];
-  try {
-    messages = (JSON.parse(readFileSync(file, 'utf8')) as { messages: string[] }).messages;
-    rmSync(file, { force: true });
-  } catch {
-    return;
-  }
+  const messages = takeOutboxSync(path.join(path.dirname(inbox!), 'outbox'), tool, sessionId);
   if (!messages.length) return;
   const text = messages.join('\n\n');
   const output = tool === 'cursor' ? { additional_context: text } : { hookSpecificOutput: { hookEventName: event, additionalContext: text } };

@@ -1,12 +1,17 @@
 // 사용자가 도구에서 직접 시작한 세션의 이벤트를 받기 위한 Hook 설정 (E-8).
 // 기존 설정은 유지하고, 이 확장 프로그램이 넣은 항목(AGENT_BOARD_HOOK=1)만 교체한다.
 
+import { execFile } from 'node:child_process';
+import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { promisify } from 'node:util';
 import type { ToolId } from '../core/types';
 import { readTextIfExists, toJson, writeFileAtomic } from '../storage/fsutil';
 import { PERMISSION_HOOK_TIMEOUT_SEC } from './permissionAsk';
 
 export const HOOK_MARKER = 'AGENT_BOARD_HOOK=1';
+
+const execFileAsync = promisify(execFile);
 
 const CLAUDE_EVENTS: [string, string?][] = [
   ['SessionStart'],
@@ -40,10 +45,43 @@ function quote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-/** node 실행 파일이 없으면 에디터 실행 파일을 node 모드로 쓴다. */
-export function hookCommand(nodePath: string, useElectron: boolean, hookScript: string, tool: ToolId, inbox: string): string {
+/**
+ * node 실행 파일이 없으면 에디터 실행 파일을 node 모드로 쓴다.
+ * native(9단계 Rust Hook)가 있으면 그것을 부르고, 사람의 답을 기다리는 경우에 쓸 node와 스크립트를 뒤에 넘긴다.
+ */
+export function hookCommand(nodePath: string, useElectron: boolean, hookScript: string, tool: ToolId, inbox: string, native?: string): string {
   const env = useElectron ? `${HOOK_MARKER} ELECTRON_RUN_AS_NODE=1` : HOOK_MARKER;
+  if (native) return `${env} ${quote(native)} ${tool} ${quote(inbox)} ${quote(nodePath)} ${quote(hookScript)}`;
   return `${env} ${quote(nodePath)} ${quote(hookScript)} ${tool} ${quote(inbox)}`;
+}
+
+/** 이 기기용 Rust Hook 파일 이름. 지금은 macOS arm64만 만든다(그 밖은 Node Hook) */
+export function nativeHookName(platform: string = process.platform, arch: string = process.arch): string | undefined {
+  return platform === 'darwin' && arch === 'arm64' ? `agent-board-hook-${platform}-${arch}` : undefined;
+}
+
+/**
+ * 확장에 들어 있는 Rust Hook(source)을 레포의 local/에 복사하고(확장 폴더는 버전마다 바뀐다), 실행되는지 확인한다.
+ * 복사본이 이미 같으면 다시 쓰지 않는다. 바꿀 때는 새 파일로 쓰고 이름을 바꿔, 실행 중인 Hook이 반쯤 쓰인 파일을 보지 않게 한다.
+ * 없거나 실행되지 않으면(다른 기기, 막힌 실행 등) undefined: Node Hook을 쓴다.
+ */
+export async function prepareNativeHook(source: string | undefined, localDir: string): Promise<string | undefined> {
+  if (!source) return undefined;
+  const dest = path.join(localDir, 'agent-board-hook');
+  try {
+    const next = await fs.readFile(source);
+    const current = await fs.readFile(dest).catch(() => undefined);
+    if (!current || !current.equals(next)) {
+      await fs.mkdir(localDir, { recursive: true });
+      const tmp = `${dest}.${process.pid}.tmp`;
+      await fs.writeFile(tmp, next, { mode: 0o755 });
+      await fs.rename(tmp, dest);
+    }
+    await execFileAsync(dest, ['--version'], { timeout: 5000 });
+    return dest;
+  } catch {
+    return undefined;
+  }
 }
 
 type Json = Record<string, unknown>;

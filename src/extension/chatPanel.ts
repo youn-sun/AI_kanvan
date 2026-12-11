@@ -23,10 +23,10 @@ import { applyChanges, chatWorktreePath, collectChanges, prepareWorktree, repoTo
 import { git, isTracked } from '../runner/git';
 import { resumeInTerminal } from '../runner/openSession';
 import { AgentMail } from '../runner/agentMail';
-import { outboxFile } from '../runner/outbox';
+import { dropOutbox, forgetTaken, writeOutbox } from '../runner/outbox';
 import { RunStore } from '../runner/runStore';
 import { findBinary } from '../runner/tools';
-import { readTextIfExists, toJson, writeFileAtomic } from '../storage/fsutil';
+import { readTextIfExists } from '../storage/fsutil';
 import { renderWebviewHtml } from './webviewHtml';
 import { ChatDiff } from './chatDiff';
 
@@ -449,30 +449,13 @@ export class ChatPanel implements vscode.Disposable {
         liveReview: {
           // 작성자가 worktree에서 일하면 그 worktree의 diff를 본다(아직 저장소에 반영 전이다).
           diff: (files, cwd) => liveDiff(cwd ?? this.d.root, files),
-          // 보드의 Hook 스크립트가 다음 PostToolUse 때 이 파일을 읽어 작성자 맥락에 넣는다 (runStore.pushOutbox와 같은 형식).
+          // 보드의 Hook이 다음 PostToolUse 때 이 알림을 가져가 작성자 맥락에 넣는다 (outbox.ts).
           deliver: async (tool, sessionId, text) => {
-            const file = outboxFile(path.join(this.d.root, '.agent-board', 'local', 'outbox'), tool, sessionId);
-            let messages: string[] = [];
-            try {
-              messages = (JSON.parse((await readTextIfExists(file)) ?? '{}') as { messages?: string[] }).messages ?? [];
-            } catch {
-              messages = [];
-            }
-            await writeFileAtomic(file, toJson({ messages: [...messages, text] }));
+            await writeOutbox(this.outboxDir, tool, sessionId, text);
           },
           // Cursor ACP 세션에서는 Hook이 돌지 않아 작업 도중 피드백을 넣을 수 없다. 넣지 않고 "다음 요청에 전달"로 표시한다.
           canDeliver: (tool, sessionId) => !(tool === 'cursor' && [...this.acps.values()].some((a) => a.host.open.has(sessionId))),
-          undeliver: async (tool, sessionId) => {
-            const file = outboxFile(path.join(this.d.root, '.agent-board', 'local', 'outbox'), tool, sessionId);
-            const text = await readTextIfExists(file);
-            if (text === undefined) return 0;
-            await fs.rm(file, { force: true });
-            try {
-              return (JSON.parse(text) as { messages?: string[] }).messages?.length ?? 0;
-            } catch {
-              return 0;
-            }
-          },
+          undeliver: (tool, sessionId) => dropOutbox(this.outboxDir, tool, sessionId),
         },
         // 8단계: `@claude inbox TASK-3: …` → 그 카드에 연결된 그 에이전트의 세션에 Hook outbox로 한 번만 전달한다.
         mail: (d, from) => this.deliverMail(d, from),
@@ -481,6 +464,8 @@ export class ChatPanel implements vscode.Disposable {
       await room.load();
       await this.detect();
       this.room = room;
+      // 지난번에 보내지 못했거나 보내다 멈춘 메시지함 메시지를 다시 보낸다.
+      void this.retryMail().catch(() => undefined);
       // 닫히기 전이면 작업 폴더 공용 상태에 올린다. 다른 창의 되돌리기가 이 창의 진행 중인 답을 본다.
       if (!this.disposed) this.workspace.rooms.add(room);
       return room;
@@ -567,8 +552,35 @@ export class ChatPanel implements vscode.Disposable {
     if (!AgentMail.available()) return { status: 'failed', error: translate(this.d.locale, 'chat.mailUnavailable') };
     this.agentMail ??= new AgentMail(store.localDir);
     const id = await this.agentMail.enqueue({ tool: target.tool, sessionId: target.sessionId, text: inboxText(d, from === 'user' ? 'user' : AGENT_NAMES[from]), from });
-    const status = await this.agentMail.deliver(id, (tool, sessionId, text, mailId) => store.pushOutbox(tool, sessionId, text, mailId));
+    // outbox에 쓰지 못하면 행은 pending으로 남고, 다음에 채팅을 열 때(retryMail) 다시 보낸다.
+    const status = await this.agentMail
+      .deliver(id, (tool, sessionId, text, mailId) => store.pushOutbox(tool, sessionId, text, mailId))
+      .catch((err: Error) => ({ error: err.message }));
+    if (typeof status !== 'string') return { status: 'pending', error: status.error, ...(role ? { role } : {}) };
     return { status: status === 'delivered' ? 'delivered' : 'pending', ...(role ? { role } : {}) };
+  }
+
+  private get outboxDir(): string {
+    return path.join(this.d.root, '.agent-board', 'local', 'outbox');
+  }
+
+  /**
+   * 보내지 못했거나(pending) 보내던 창이 멈춘(오래된 sending) 메시지를 다시 보낸다.
+   * outbox에 이미 있거나 Hook이 이미 가져간 메시지는 다시 쓰지 않는다(outbox.ts). 그다음 필요 없어진 taken 기록을 지운다.
+   */
+  private async retryMail(): Promise<void> {
+    if (!AgentMail.available()) return;
+    const store = new RunStore(path.join(this.d.root, '.agent-board', 'local'));
+    this.agentMail ??= new AgentMail(store.localDir);
+    const mail = this.agentMail;
+    for (const id of await mail.unfinished()) {
+      await mail.deliver(id, (tool, sessionId, text, mailId) => store.pushOutbox(tool, sessionId, text, mailId)).catch(() => undefined);
+    }
+    // 아직 다시 맡을 수 있는 메시지(pending·sending)의 기록만 남긴다.
+    await forgetTaken(store.outboxDir, async (id) => {
+      const row = await mail.get(id);
+      return !!row && (row.status === 'pending' || row.status === 'sending');
+    });
   }
 
   private closeAcp(): void {
