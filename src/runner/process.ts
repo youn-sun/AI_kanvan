@@ -61,6 +61,9 @@ export async function spawnAgent(opts: SpawnOptions): Promise<AgentProcess> {
     });
   });
 
+  // 프로세스 자체의 종료. 출력이 닫히는 close와 달리, 손자 프로세스가 출력을 붙잡고 있어도 온다.
+  const ended = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+
   return {
     pid: child.pid!,
     startedAt: new Date().toISOString(),
@@ -69,7 +72,7 @@ export async function spawnAgent(opts: SpawnOptions): Promise<AgentProcess> {
       if (child.exitCode !== null || child.signalCode !== null) return 'exited';
       child.kill('SIGINT');
       const wait = (ms: number) =>
-        Promise.race([exited.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), ms))]);
+        Promise.race([Promise.race([exited, ended]).then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), ms))]);
       if (await wait(timeoutMs / 2)) return 'exited';
       child.kill('SIGTERM');
       return (await wait(timeoutMs / 2)) ? 'exited' : 'timeout';

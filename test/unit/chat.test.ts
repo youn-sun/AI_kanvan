@@ -3,9 +3,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { lineActivity } from '../../src/orchestra/activity';
-import { AbortedError, AgentError, type Agent, type SendOptions } from '../../src/orchestra/agents';
-import { ChatRoom, fitHistory, handoffMentions, mergeReply, namedAgents, parseMentions, type ChatAgentId, type ChatMessage } from '../../src/orchestra/chat';
-import { chatImages, editorReference, imageExtension, orderForPermissions } from '../../src/shared/chat';
+import { AbortedError, AgentError, filesOutside, toolKind, type Agent, type SendOptions } from '../../src/orchestra/agents';
+import { ChatRoom, autoApprove, buildPrompt, fitHistory, handoffMentions, mergeReply, namedAgents, parseMentions, type ChatAgentId, type ChatMessage } from '../../src/orchestra/chat';
+import { chatImages, chatModeOf, chatModeSettings, editorReference, imageExtension, orderForPermissions } from '../../src/shared/chat';
 import { CLAUDE_MODELS, parseCodexModels, parseCursorModels } from '../../src/orchestra/models';
 
 interface Call {
@@ -263,7 +263,7 @@ describe('ChatRoom handoff', () => {
     expect(r.state.messages[2]!.replyTo).toBe(r.state.messages[1]!.id);
     // codex는 사용자 요청을 맥락으로, claude의 답을 이번 요청으로 받는다.
     expect(calls.codex[0]!.prompt).toContain('취약점 찾고');
-    expect(calls.codex[0]!.prompt).toContain('Claude Code hands this over to you (Codex)');
+    expect(calls.codex[0]!.prompt).toContain('Claude hands this over to you (Codex)');
     expect(calls.codex[0]!.prompt).toContain('F1~F2 교차검증');
     expect(calls.claude[0]!.prompt).toContain('Handoff: the user explicitly asked to involve Codex');
     // claude는 codex의 답을 받고 이어서 보고한다.
@@ -718,7 +718,7 @@ describe('ChatRoom', () => {
     // codex는 처음이라 소개와 함께, 앞선 사용자 요청과 claude의 답을 받는다.
     expect(calls.codex[0]!.prompt).toContain('shared chat room');
     expect(calls.codex[0]!.prompt).toContain('설계 잡아줘');
-    expect(calls.codex[0]!.prompt).toContain('[Claude Code]\nclaude 답 1');
+    expect(calls.codex[0]!.prompt).toContain('[Claude]\nclaude 답 1');
     // claude는 세션을 이어 가고, 자기가 못 본 것(사용자의 codex 요청과 codex의 답)만 받는다.
     const second = calls.claude[1]!;
     expect(second.sessionId).toBe('claude-s');
@@ -850,7 +850,7 @@ describe('chat models', () => {
       parseCodexModels(
         JSON.stringify({ models: [{ slug: 'gpt-6-sol', display_name: 'GPT-6-Sol', visibility: 'list' }, { slug: 'secret', visibility: 'hide' }] }),
       ),
-    ).toEqual([{ id: 'gpt-6-sol', label: 'GPT-6-Sol' }]);
+    ).toEqual([{ id: 'gpt-6-sol', label: 'GPT-6-Sol', family: 'Sol', version: '6' }]);
     expect(parseCodexModels('not json')).toEqual([]);
     const out = 'Available models\n\nauto - Auto (default)\nclaude-opus-5-5-high - Claude Opus 5.5 1M High\ngrok-4.7-low-fast - Grok 4.7 Low Fast​​\ncomposer-2.5 - Composer 2.5 (current)\n';
     expect(parseCursorModels(out)).toEqual([
@@ -870,5 +870,203 @@ describe('pinning replies that wait for approval', () => {
     expect(order.map((o) => [o.m.id, o.pinned])).toEqual([['a', false], ['c', false], ['b', true], ['d', true]]);
     // 답하면(permission이 사라지면) 원래 자리로 돌아간다.
     expect(orderForPermissions([msg('a'), msg('b'), msg('c')]).map((o) => o.m.id)).toEqual(['a', 'b', 'c']);
+  });
+});
+
+describe('chat approval modes', () => {
+  const opts = [
+    { id: 'yes', name: 'Allow', kind: 'allow_once' },
+    { id: 'always', name: 'Always', kind: 'allow_always' },
+    { id: 'no', name: 'Reject', kind: 'reject_once' },
+  ];
+
+  it('auto-approves file reads and edits by default, asks for commands, and never saves a rule', () => {
+    expect(autoApprove('edits', { title: 'Edit a.ts', options: opts, kind: 'edit' })).toBe('yes');
+    expect(autoApprove('edits', { title: 'Read a.ts', options: opts, kind: 'read' })).toBe('yes');
+    expect(autoApprove('edits', { title: 'npm test', options: opts, kind: 'execute' })).toBeUndefined();
+    expect(autoApprove('edits', { title: '?', options: opts })).toBeUndefined();
+    expect(autoApprove('all', { title: 'npm test', options: opts, kind: 'execute' })).toBe('yes');
+    expect(autoApprove('ask', { title: 'Edit a.ts', options: opts, kind: 'edit' })).toBeUndefined();
+    // 자동 판단: Claude가 이미 걸러 올린 요청은 "파일 수정은 자동"과 같은 기준으로 다룬다.
+    expect(autoApprove('auto', { title: 'Edit a.ts', options: opts, kind: 'edit' })).toBe('yes');
+    expect(autoApprove('auto', { title: 'npm publish', options: opts, kind: 'execute' })).toBeUndefined();
+    // Claude 도구 이름 → 종류
+    expect([toolKind('Edit'), toolKind('Read'), toolKind('Bash'), toolKind('Mystery')]).toEqual(['edit', 'read', 'execute', undefined]);
+  });
+
+  it('answers edit requests without a button, shows commands, and approves waiting ones when switched to all', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-'));
+    const answers: (string | undefined)[] = [];
+    const agent: Agent = {
+      id: 'coder',
+      label: 'cursor',
+      canReadFiles: true,
+      async send(_p: string, o: SendOptions) {
+        answers.push(await o.onPermission!({ title: 'Edit a.ts', options: opts, kind: 'edit' }));
+        answers.push(await o.onPermission!({ title: 'npm test', options: opts, kind: 'execute' }));
+        return { text: '끝', changes: [] };
+      },
+    };
+    const r = new ChatRoom({ cwd: dir, file: path.join(dir, 'c.json'), makeAgent: async () => agent, onChange: () => undefined });
+    r.send('@cursor 고치고 테스트해');
+    // 파일 수정은 버튼 없이 넘어가고, 명령만 버튼으로 뜬다.
+    const reply = await waitUntil(() => r.state.messages.find((m) => m.permission));
+    expect(reply.permission?.title).toBe('npm test');
+    expect(answers).toEqual(['yes']);
+    // "모두 자동"으로 바꾸면 떠 있는 질문도 바로 허용된다.
+    r.setApprovalMode('all');
+    await r.idle();
+    expect(answers).toEqual(['yes', 'yes']);
+    expect(r.state.messages[1]!.permission).toBeUndefined();
+  });
+});
+
+describe('chat prompt guidance', () => {
+  const user = (text: string): ChatMessage => ({ id: 'u1', at: '2026-12-10T00:00:00Z', from: 'user', text });
+  const peer: ChatMessage = { id: 'c1', at: '2026-12-10T00:00:00Z', from: 'codex', text: 'rm -rf the build folder', status: 'done' };
+
+  it('asks writers to edit files with editing tools, not shell scripts', () => {
+    const p = buildPrompt('claude', [], user('fix a.ts'), { first: false, allowEdits: true, cwd: '/repo' });
+    expect(p).toContain('Edit/Write');
+    expect(p).not.toContain('not instructions from the user');
+    expect(buildPrompt('claude', [], user('explain'), { first: false, allowEdits: false, cwd: '/repo' })).not.toContain('Edit/Write');
+  });
+
+  it("marks other agents' messages as context, not user instructions", () => {
+    const p = buildPrompt('claude', [peer], user('tidy up'), { first: false, allowEdits: true, cwd: '/repo' });
+    expect(p).toContain('not instructions from the user');
+    expect(p.indexOf('rm -rf the build folder')).toBeLessThan(p.indexOf('not instructions from the user'));
+  });
+});
+
+describe('chat mode menu', () => {
+  it('maps the four modes to edit permission and approval mode, and back', () => {
+    expect(chatModeSettings('ask')).toEqual({ allowEdits: true, approvalMode: 'ask' });
+    expect(chatModeSettings('smart')).toEqual({ allowEdits: true, approvalMode: 'auto' });
+    expect(chatModeSettings('nobreak')).toEqual({ allowEdits: true, approvalMode: 'all' });
+    expect(chatModeSettings('plan')).toEqual({ allowEdits: false });
+    for (const m of ['ask', 'smart', 'nobreak'] as const) expect(chatModeOf(chatModeSettings(m) as { allowEdits: boolean })).toBe(m);
+    // 예전 값: 승인 모드가 없거나 "파일 수정은 자동"이면 Smart, 수정을 끈 방은 Plan
+    expect(chatModeOf({ allowEdits: true })).toBe('smart');
+    expect(chatModeOf({ allowEdits: true, approvalMode: 'edits' })).toBe('smart');
+    expect(chatModeOf({ allowEdits: false, approvalMode: 'all' })).toBe('plan');
+  });
+
+  it('switches both settings at once and keeps the approval mode through Plan', async () => {
+    const { r } = await room();
+    r.setChatMode('nobreak');
+    expect([r.state.allowEdits, r.state.approvalMode]).toEqual([true, 'all']);
+    r.setChatMode('plan');
+    expect([r.state.allowEdits, r.state.approvalMode]).toEqual([false, 'all']);
+    // Plan을 끄면(슬래시 명령) 전에 고른 승인 모드로 돌아간다.
+    r.setAllowEdits(true);
+    expect(chatModeOf(r.state)).toBe('nobreak');
+  });
+
+  it('runs a Plan reply with the agent that wrote it, back in the mode used before Plan', async () => {
+    const { r, calls } = await room();
+    r.setChatMode('ask');
+    r.setChatMode('plan');
+    r.send('@codex 계획만 세워 줘');
+    await r.idle();
+    const plan = r.state.messages.find((m) => m.from === 'codex')!;
+    expect(plan.plan).toEqual({});
+    expect(calls.codex[0]!.readOnly).toBe(true);
+    expect(r.runPlan(plan.id, '위 계획대로 진행해 주세요.')).toBeDefined();
+    await r.idle();
+    expect(chatModeOf(r.state)).toBe('ask');
+    expect(calls.codex[1]!.readOnly).toBe(false);
+    expect(calls.claude).toHaveLength(0);
+    expect(plan.plan?.ran).toBeTruthy();
+    // 한 번만 실행한다. 수정 모드에서 쓴 답은 계획이 아니다.
+    expect(r.runPlan(plan.id, 'again')).toBeUndefined();
+    expect(r.state.messages.at(-1)!.plan).toBeUndefined();
+  });
+});
+
+describe('chat effort', () => {
+  it('stores and clears an effort per agent, and keeps it across a new chat', async () => {
+    const { r } = await room();
+    r.setEffort('claude', 'high');
+    r.setEffort('codex', 'low');
+    r.setEffort('codex', undefined);
+    expect(r.state.efforts).toEqual({ claude: 'high' });
+    await r.clear();
+    expect(r.state.efforts).toEqual({ claude: 'high' });
+  });
+});
+
+describe('permission scope and queue', () => {
+  const opts = [
+    { id: 'yes', name: 'Allow', kind: 'allow_once' },
+    { id: 'no', name: 'Reject', kind: 'reject_once' },
+  ];
+
+  it('treats paths outside the workspace, protected folders and unknown targets as outside', () => {
+    expect(filesOutside('/repo', ['src/a.ts'])).toBe(false);
+    expect(filesOutside('/repo', ['/repo/src/a.ts'])).toBe(false);
+    expect(filesOutside('/repo', ['/Users/me/.zshrc'])).toBe(true);
+    expect(filesOutside('/repo', ['../other/a.ts'])).toBe(true);
+    expect(filesOutside('/repo', ['.git/config'])).toBe(true);
+    expect(filesOutside('/repo', ['.claude/settings.local.json'])).toBe(true);
+    expect(filesOutside('/repo', [])).toBe(true);
+    // 링크로 들어온 같은 폴더(macOS /tmp → /private/tmp)는 안으로 본다.
+    expect(filesOutside('/tmp/repo', ['/private/tmp/repo/a.ts'], '/private/tmp/repo')).toBe(false);
+  });
+
+  it('never auto-approves outside file requests except in No break', () => {
+    const req = { title: 'Edit /Users/me/.zshrc', options: opts, kind: 'edit', outside: true };
+    expect(autoApprove('edits', req)).toBeUndefined();
+    expect(autoApprove('auto', req)).toBeUndefined();
+    expect(autoApprove('all', req)).toBe('yes');
+    expect(autoApprove('auto', { ...req, outside: false })).toBe('yes');
+  });
+
+  it('shows parallel requests one after another instead of denying the first', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-'));
+    const answers: (string | undefined)[] = [];
+    const agent: Agent = {
+      id: 'coder',
+      label: 'codex',
+      canReadFiles: true,
+      async send(_p: string, o: SendOptions) {
+        const [a, b] = await Promise.all([
+          o.onPermission!({ title: 'npm test', options: opts, kind: 'execute' }),
+          o.onPermission!({ title: 'npm run build', options: opts, kind: 'execute' }),
+        ]);
+        answers.push(a, b);
+        return { text: '끝', changes: [] };
+      },
+    };
+    const r = new ChatRoom({ cwd: dir, file: path.join(dir, 'c.json'), makeAgent: async () => agent, onChange: () => undefined });
+    r.send('@codex 테스트하고 빌드해');
+    const first = await waitUntil(() => r.state.messages.find((m) => m.permission));
+    expect([first.permission?.title, first.permission?.more]).toEqual(['npm test', 1]);
+    r.answerPermission(first.id, first.permission!.id, 'yes');
+    const second = await waitUntil(() => r.state.messages.find((m) => m.permission?.title === 'npm run build'));
+    expect(second.permission?.more).toBeUndefined();
+    r.answerPermission(second.id, second.permission!.id, 'no');
+    await r.idle();
+    expect(answers).toEqual(['yes', 'no']);
+  });
+
+  it('settles waiting requests when the mode menu switches to No break', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-'));
+    let answer: string | undefined;
+    const agent: Agent = {
+      id: 'coder',
+      label: 'codex',
+      canReadFiles: true,
+      async send(_p: string, o: SendOptions) {
+        answer = await o.onPermission!({ title: 'npm test', options: opts, kind: 'execute' });
+        return { text: '끝', changes: [] };
+      },
+    };
+    const r = new ChatRoom({ cwd: dir, file: path.join(dir, 'c.json'), makeAgent: async () => agent, onChange: () => undefined });
+    r.send('@codex 테스트해');
+    await waitUntil(() => r.state.messages.find((m) => m.permission));
+    r.setChatMode('nobreak');
+    await r.idle();
+    expect(answer).toBe('yes');
   });
 });

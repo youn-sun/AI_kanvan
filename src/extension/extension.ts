@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { ToolId } from '../core/types';
 import { RunService, type MatcherTool } from '../runner/runService';
-import { RunStore } from '../runner/runStore';
+import { openRunStore } from '../runner/sqliteRunStore';
 import { BoardRepository } from '../storage/repository';
 import { toLocale, translate } from '../shared/i18n';
 import { BoardController } from './boardController';
@@ -42,6 +42,7 @@ export function activate(context: vscode.ExtensionContext): { controller?: Board
     toolPaths: toolPathsSetting,
     models: () => vscode.workspace.getConfiguration('agentBoard').get<Partial<Record<ToolId, string>>>('chatModels') ?? {},
     cursorAcp: () => vscode.workspace.getConfiguration('agentBoard').get<boolean>('cursorAcp') ?? true,
+    chatWorktrees: () => vscode.workspace.getConfiguration('agentBoard').get<boolean>('chatWorktrees') ?? false,
     newChat: () => void openNewChat(),
   });
   // 지금 창은 그대로 두고 빈 대화로 새 창을 연다.
@@ -74,7 +75,8 @@ export function activate(context: vscode.ExtensionContext): { controller?: Board
     controller = new BoardController(context, repo, locale);
     const toolPaths = () => vscode.workspace.getConfiguration('agentBoard').get<Partial<Record<ToolId, string>>>('toolPaths') ?? {};
     const config = () => vscode.workspace.getConfiguration('agentBoard');
-    runService = new RunService(controller, new RunStore(repo.localDir), context.asAbsolutePath('dist/hook.js'), toolPaths, {
+    // 7단계: node:sqlite가 있으면 실행 기록을 .agent-board/local/board.db에 둔다(창 여러 개가 서로 덮어쓰지 않게). 없으면 기존 JSON.
+    runService = new RunService(controller, openRunStore(repo.localDir), context.asAbsolutePath('dist/hook.js'), toolPaths, {
       autoCreate: () => config().get<boolean>('autoCreateCards', true),
       matcherTool: () => config().get<MatcherTool>('matcherTool', 'auto'),
       canvasGuide: context.asAbsolutePath('docs/canvas-guide.md'),

@@ -40,9 +40,19 @@ export function resumeInTerminal(tool: ToolId, binary: string, sessionId: string
   const args = tool === 'codex' ? ['resume', sessionId] : ['--resume', sessionId];
   const terminal = vscode.window.createTerminal({ name: `${tool} ${sessionId.slice(0, 8)}`, cwd });
   terminal.show();
-  terminal.sendText([binary, ...args].map(shellQuote).join(' '));
+  terminal.sendText(resumeCommand(binary, args, process.platform));
+}
+
+/** 터미널에 보낼 명령. Windows 기본 터미널(PowerShell)은 따옴표로 감싼 경로를 호출 연산자(&)로만 실행한다 */
+export function resumeCommand(binary: string, args: string[], platform: NodeJS.Platform): string {
+  if (platform === 'win32') return `& ${[binary, ...args].map(psQuote).join(' ')}`;
+  return [binary, ...args].map(shellQuote).join(' ');
 }
 
 function shellQuote(s: string): string {
   return /^[\w./:@=-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function psQuote(s: string): string {
+  return `'${s.replace(/'/g, "''")}'`;
 }

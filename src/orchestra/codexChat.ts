@@ -6,6 +6,7 @@ import { obj, str, totalTokens } from '../adapters/types';
 import { ASK_WAIT_MS, ALLOW_ONCE, REJECT_ONCE } from '../runner/permissionAsk';
 import { envWithBinary } from '../runner/tools';
 import { AcpConnection, guardRequest, progressLine } from './acp';
+import type { Effort } from '../shared/chat';
 import { AbortedError, AgentError, workspaceImages, type Agent, type AgentReply, type SendOptions } from './agents';
 
 const ALLOW_IN_PROJECT = 'codex_allow_in_project';
@@ -24,10 +25,27 @@ export interface CodexChatApprovals {
 interface CodexChatOptions {
   binary: string;
   cwd: string;
+  /** 채팅 첨부 이미지의 기준 폴더. 에이전트가 worktree에서 일해도 이미지는 저장소에 있다. 없으면 cwd */
+  imageRoot?: string;
   model?: string;
+  /** 생각 깊이. 턴마다 turn/start에 넘긴다 */
+  effort?: Effort;
   sessionId?: string;
   approvals: CodexChatApprovals;
   spawnServer?: () => ChildProcessWithoutNullStreams;
+}
+
+/** 작업 폴더 안의 파일 변경인지. 밖을 건드리는 변경은 승인 모드가 자동으로 넘기지 않게 종류를 비운다. */
+function fileChangeInside(root: string, params: Json): boolean {
+  const changes = Array.isArray(params.changes) ? params.changes : [];
+  const files = changes.flatMap((change) => {
+    const file = str(obj(change).path);
+    return file ? [file] : [];
+  });
+  return files.every((file) => {
+    const relative = path.relative(root, path.resolve(root, file));
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  });
 }
 
 /** 저장한 승인은 현재 프로젝트의 정확히 같은 명령에만 적용한다. */
@@ -74,7 +92,16 @@ export class CodexChatAgent implements Agent {
     const extra = params.additionalPermissions ? JSON.stringify(params.additionalPermissions, null, 2) : undefined;
     const detail = [str(params.cwd) ?? str(params.grantRoot), extra, str(params.reason)].filter(Boolean);
     const options = key ? [ONCE, ALWAYS, DENY] : [ONCE, DENY];
-    const answer = await opts.onPermission({ title: [title, ...detail].join('\n'), options }, scope);
+    // 종류: 작업 폴더 안 파일 변경은 edit, 명령은 execute, 네트워크는 fetch. 채팅 기본 모드(파일 수정은 자동)가 edit만 버튼을 건너뛴다.
+    // 폴더 밖 파일 변경과 추가 권한이 붙은 요청은 종류를 비워 항상 묻는다.
+    const fileEdit = method === 'item/fileChange/requestApproval' && fileChangeInside(root, params);
+    const kind = extra ? undefined : host ? 'fetch' : fileEdit ? 'edit' : method === 'item/fileChange/requestApproval' ? undefined : 'execute';
+    // 폴더 밖 파일 변경·추가 권한이 붙은 요청은 어느 자동 모드에서도 묻는다.
+    const outside = !!extra || (method === 'item/fileChange/requestApproval' && !fileEdit);
+    const answer = await opts.onPermission(
+      { title: [title, ...detail].join('\n'), options, ...(kind ? { kind } : {}), ...(outside ? { outside } : {}), ...(command && kind === 'execute' ? { command } : {}) },
+      scope,
+    );
     if (scope.aborted) return deny;
     if (answer === ALLOW_ONCE) return { decision: 'accept' };
     if (answer !== ALLOW_IN_PROJECT || !key) return deny;
@@ -85,7 +112,8 @@ export class CodexChatAgent implements Agent {
   async send(prompt: string, opts: SendOptions): Promise<AgentReply> {
     if (opts.signal?.aborted) throw new AbortedError();
     const root = await fs.realpath(this.o.cwd);
-    const images = await workspaceImages(root, opts.images ?? []);
+    const imageRoot = this.o.imageRoot ? await fs.realpath(this.o.imageRoot) : root;
+    const images = (await workspaceImages(imageRoot, opts.images ?? [])).map((image) => path.resolve(imageRoot, image));
     if (opts.signal?.aborted) throw new AbortedError();
 
     const child = this.o.spawnServer?.() ?? spawn(this.o.binary, ['app-server'], {
@@ -179,9 +207,9 @@ export class CodexChatAgent implements Agent {
       opts.onSession?.(threadId);
       if (opts.signal?.aborted) throw new AbortedError();
 
-      const input = [{ type: 'text', text: prompt }, ...images.map((image) => ({ type: 'localImage', path: path.resolve(root, image) }))];
+      const input = [{ type: 'text', text: prompt }, ...images.map((image) => ({ type: 'localImage', path: image }))];
       submitted = true;
-      const started = await guard(rpc.request('turn/start', { threadId, input }));
+      const started = await guard(rpc.request('turn/start', { threadId, input, ...(this.o.effort ? { effort: this.o.effort } : {}) }));
       turnId ??= str(obj(started.turn).id);
       const result = await guard(completed);
       if (result.status === 'interrupted') throw new AbortedError();

@@ -6,10 +6,12 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import type { Adapter } from '../adapters/types';
 import type { AgentUsage } from '../core/runs';
-import { ASK_ENV, ASK_WAIT_MS, REQUEST_SUFFIX, answerFile, askOptions, type AskTool } from '../runner/permissionAsk';
+import type { ToolId } from '../core/types';
+import { ASK_ENV, ASK_WAIT_MS, GUARD_ENV, GUARD_OPTIONS, REQUEST_SUFFIX, answerFile, askOptions, guardSettings, type AskTool } from '../runner/permissionAsk';
 import { spawnAgent } from '../runner/process';
 import { envWithBinary } from '../runner/tools';
 import { pathExists } from '../storage/fsutil';
+import { lineActivity } from './activity';
 
 export type Speaker = 'user' | 'orchestrator' | 'gpt' | 'cursor' | 'coder';
 export type AgentId = 'gpt' | 'cursor' | 'coder';
@@ -29,11 +31,43 @@ export interface SendOptions {
   onPermission?: (req: PermissionRequest, signal?: AbortSignal) => Promise<string | undefined>;
 }
 
+/** 설정·저장소 내부라 자동으로 고치게 두지 않는 폴더 */
+const PROTECTED_DIRS = new Set(['.git', '.claude', '.codex', '.cursor']);
+
+/**
+ * 파일 요청이 작업 폴더 밖(또는 보호 폴더)을 건드리는지. 경로를 하나도 모르면 밖으로 본다(자동 허용하지 않는다).
+ * cwd와 그 실제 경로(realCwd) 어느 쪽에 대해 안쪽이면 안으로 본다(macOS의 /tmp → /private/tmp 같은 링크).
+ */
+export function filesOutside(cwd: string, paths: string[], realCwd = cwd): boolean {
+  const list = paths.filter((p) => typeof p === 'string' && p.length > 0);
+  if (!list.length) return true;
+  const insideOf = (root: string, p: string) => {
+    const rel = path.relative(root, path.resolve(root, p));
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+    return !rel.split(/[\\/]/).some((seg) => PROTECTED_DIRS.has(seg.toLowerCase()));
+  };
+  return list.some((p) => !insideOf(cwd, p) && !insideOf(realCwd, p));
+}
+
 export interface PermissionRequest {
   /** 예: "Edit src/a.ts" */
   title: string;
   /** kind: allow_once · allow_always · reject_once · reject_always */
   options: { id: string; name: string; kind: string }[];
+  /**
+   * 무엇을 하려는지(ACP ToolKind 기준): read · edit · delete · move · search · execute · fetch · other.
+   * 채팅의 승인 모드가 이것으로 자동 허용 여부를 정한다. 모르면 비워 둔다(항상 묻는다)
+   */
+  kind?: string;
+  /**
+   * 작업 폴더 밖(또는 .git·.claude 설정)을 건드리는 파일 요청이거나, 대상을 알 수 없는 파일 요청.
+   * 승인 모드가 파일 작업을 자동으로 허용해도 이런 요청은 사람에게 묻는다
+   */
+  outside?: boolean;
+  /** Smart 모드 보호가 붙잡은 위험한 명령. 이미 auto 판단을 지났으므로 No break가 아니면 자동 허용하지 않는다 */
+  risky?: boolean;
+  /** 셸 명령 요청의 명령 원문(화면 제목은 잘릴 수 있다). Smart 모드가 이것으로 읽기 전용 명령을 가린다 */
+  command?: string;
 }
 
 export interface AgentReply {
@@ -66,6 +100,16 @@ export async function workspaceImages(cwd: string, images: readonly string[]): P
     return real === absolute && (await fs.stat(absolute).catch(() => undefined))?.isFile() ? image : undefined;
   }));
   return paths.filter((image): image is string => image !== undefined);
+}
+
+/** Claude Code 도구 이름 → 권한 요청 종류(ACP ToolKind 기준). 모르면 undefined(항상 묻는다) */
+export function toolKind(toolName: unknown): string | undefined {
+  if (typeof toolName !== 'string') return undefined;
+  if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(toolName)) return 'edit';
+  if (['Read', 'Glob', 'Grep', 'LS', 'NotebookRead'].includes(toolName)) return 'read';
+  if (toolName === 'Bash') return 'execute';
+  if (toolName === 'WebFetch' || toolName === 'WebSearch') return 'fetch';
+  return undefined;
 }
 
 /** 다시 시도해도 되는 실패(시간 초과, 일시적 네트워크·서버 오류)인지 표시한다. */
@@ -143,6 +187,8 @@ export interface CliAgentOptions {
   sessionId?: string;
   /** Codex의 권한 요청도 채팅에서 묻는다(보드의 Codex PermissionRequest Hook이 설치돼 있을 때) */
   askCodex?: boolean;
+  /** Smart(auto) 모드 Claude의 위험한 명령을 채팅에 다시 묻는 보호 Hook 명령(보드의 Hook 명령). 없으면 보호하지 않는다 */
+  guardHook?: string;
 }
 
 /** 어댑터의 headless 실행을 한 번의 요청·응답으로 감싼다. 두 번째 요청부터는 같은 세션을 이어 간다. */
@@ -169,14 +215,22 @@ export class CliAgent implements Agent {
     const answer = async (file: string) => {
       const id = file.slice(0, -REQUEST_SUFFIX.length);
       if (!/^[a-zA-Z0-9-]{1,100}$/.test(id)) return;
-      const req = JSON.parse(await fs.readFile(path.join(dir, file), 'utf8')) as { id: string; title: string };
+      const req = JSON.parse(await fs.readFile(path.join(dir, file), 'utf8')) as { id: string; title: string; guard?: boolean; input?: { tool_name?: unknown; tool_input?: Record<string, unknown> } };
       if (req.id !== id || typeof req.title !== 'string') return;
+      const kind = toolKind(req.input?.tool_name);
+      // 파일 요청은 대상 경로가 작업 폴더 안일 때만 자동 허용될 수 있다(Claude는 주로 폴더 밖·보호 파일일 때 묻는다).
+      const ti = req.input?.tool_input ?? {};
+      const targets = [ti.file_path, ti.notebook_path, ti.path].filter((v): v is string => typeof v === 'string');
+      const outside = kind && kind !== 'execute' && kind !== 'fetch' ? filesOutside(this.o.cwd, targets, await fs.realpath(this.o.cwd).catch(() => this.o.cwd)) : false;
       // Hook이 요청 파일을 지우면(답을 포기함: 시간 초과나 Claude 종료) 그 버튼을 바로 거두고 다음 요청으로 넘어간다.
       // ASK_WAIT_MS도 함께 건다(요청 파일 확인이 늦어도 버튼이 남지 않게).
       const gone = new AbortController();
       withdrawn.set(file, gone);
       try {
-        const optionId = await onPermission({ title: req.title, options: askOptions(tool) }, AbortSignal.any([gone.signal, AbortSignal.timeout(ASK_WAIT_MS)]));
+        const optionId = await onPermission(
+          { title: req.title, options: req.guard ? GUARD_OPTIONS : askOptions(tool), ...(req.guard ? { risky: true } : {}), ...(kind ? { kind } : {}), ...(outside ? { outside } : {}), ...(typeof ti.command === 'string' ? { command: ti.command } : {}) },
+          AbortSignal.any([gone.signal, AbortSignal.timeout(ASK_WAIT_MS)]),
+        );
         // 거둔 요청이나 그사이 사라진 요청에는 답 파일을 쓰지 않는다(아무도 읽지 않아 남는다).
         if (gone.signal.aborted || !(await pathExists(path.join(dir, file)))) return;
         const tmp = path.join(dir, `.${id}.answer.tmp`);
@@ -224,6 +278,8 @@ export class CliAgent implements Agent {
     // Claude는 항상, Codex는 이 작업 폴더에 보드의 PermissionRequest Hook이 설치돼 있을 때만(askCodex) 묻는다.
     const askTool = adapter.id === 'claude' || (adapter.id === 'codex' && this.o.askCodex) ? adapter.id : undefined;
     const canAsk = !!opts.onPermission && !this.o.readOnly && !!askTool;
+    // auto 권한 모드는 사용자가 시킨 일이면 위험해도 실행한다. 위험한 명령은 PreToolUse Hook으로 채팅에 다시 묻는다.
+    const guard = canAsk && adapter.id === 'claude' && this.o.options?.permissionMode === 'auto' && !!this.o.guardHook;
     const launch = adapter.buildLaunch({
       prompt,
       cwd: this.o.cwd,
@@ -233,13 +289,19 @@ export class CliAgent implements Agent {
       addDirs: [],
       images,
       // codex exec는 기본으로 승인을 묻지 않는다. 물을 수 있을 때만 승인 정책을 on-request로 켜 Hook이 받게 한다.
-      options: canAsk && adapter.id === 'codex' ? { ...this.o.options, approval: 'on-request' } : this.o.options,
+      options:
+        canAsk && adapter.id === 'codex'
+          ? { ...this.o.options, approval: 'on-request' }
+          : guard
+            ? { ...this.o.options, settings: guardSettings(this.o.guardHook!) }
+            : this.o.options,
     });
     if (launch.presetSessionId) this.sessionId = launch.presetSessionId;
     if (this.sessionId) opts.onSession?.(this.sessionId);
 
     let text: string | undefined;
     let failure: string | undefined;
+    let worked = false;
     let usage: AgentUsage | undefined;
     const changes = new Set<string>();
     // 채팅처럼 사람이 답할 수 있으면 Claude의 권한 요청을 Hook으로 받아 묻는다(permissionAsk). 읽기 전용이면 묻지 않고 거절된다.
@@ -252,10 +314,12 @@ export class CliAgent implements Agent {
       command: this.o.binary,
       args: launch.args,
       cwd: this.o.cwd,
-      env: envWithBinary(this.o.binary, ask ? { [ASK_ENV]: ask.dir } : {}),
+      env: envWithBinary(this.o.binary, ask ? { [ASK_ENV]: ask.dir, ...(guard ? { [GUARD_ENV]: '1' } : {}) } : {}),
       logFile: path.join(this.o.logDir, `${this.o.adapter.id}-${Date.now()}-${++this.calls}.jsonl`),
       onLine: (line) => {
         opts.onLine?.(line);
+        // 도구 사용(명령 실행·파일 읽기 등)이 보이면 이 턴은 일을 시작했다.
+        if (!worked && lineActivity(adapter.id as ToolId, line).activity) worked = true;
         for (const e of adapter.parseStreamLine(line)) {
           if (e.sessionId && e.sessionId !== this.sessionId) {
             this.sessionId = e.sessionId;
@@ -265,6 +329,8 @@ export class CliAgent implements Agent {
           if (e.type === 'response.completed' && p.summary?.trim()) text = p.summary.trim();
           if (p.usage) usage = p.usage;
           if (e.type === 'run.failed') failure = p.error ?? 'failed';
+          // 도구를 쓰거나 파일을 고쳤으면 이 턴은 실제로 일을 했다(실패해도 같은 요청을 새 세션으로 다시 보내지 않는다).
+          if (e.type === 'tool.used' || e.type === 'file.changed') worked = true;
           if (e.type === 'file.changed' && p.changes?.length) {
             for (const c of p.changes) changes.add(c);
             opts.onFiles?.(p.changes);
@@ -278,27 +344,43 @@ export class CliAgent implements Agent {
 
     let timedOut = false;
     let aborted = false;
+    // 멈추기: SIGINT → SIGTERM으로도 안 끝나면 SIGKILL. 그 뒤에도 출력이 닫히지 않으면(에이전트가 띄운 개발 서버 같은
+    // 손자 프로세스가 출력을 붙잡음) 잠시 뒤 기다리기를 그만둔다. 그러지 않으면 답이 계속 "작업 중"으로 남는다.
+    let giveUp!: (v: Awaited<typeof proc.exited>) => void;
+    const gaveUp = new Promise<Awaited<typeof proc.exited>>((r) => (giveUp = r));
+    const forceStop = async () => {
+      if ((await proc.stop(10_000)) === 'timeout') {
+        try {
+          process.kill(proc.pid, 'SIGKILL');
+        } catch {
+          // 이미 끝났다.
+        }
+      }
+      setTimeout(() => giveUp({ code: null, signal: 'SIGKILL', stderrTail: '' }), 5_000).unref?.();
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      void proc.stop(10_000);
+      void forceStop();
     }, opts.timeoutMs);
     const onAbort = () => {
       aborted = true;
-      void proc.stop(10_000);
+      void forceStop();
     };
     opts.signal?.addEventListener('abort', onAbort, { once: true });
-    const exit = await proc.exited.finally(() => {
+    const exit = await Promise.race([proc.exited, gaveUp]).finally(() => {
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onAbort);
       void ask?.close();
     });
 
     if (aborted) throw new AbortedError();
-    if (timedOut) throw new AgentError(`${this.label}: no reply within ${Math.round(opts.timeoutMs / 1000)}s`, true);
-    if (failure && !text) throw new AgentError(`${this.label}: ${failure}`, isTransient(failure));
+    // 일을 한 뒤의 실패는 noReset으로 표시한다. 채팅방이 세션을 지우고 처음부터 다시 보내면 같은 수정·명령이 두 번 실행된다.
+    const mark = (err: AgentError) => (worked ? Object.assign(err, { noReset: true }) : err);
+    if (timedOut) throw mark(new AgentError(`${this.label}: no reply within ${Math.round(opts.timeoutMs / 1000)}s`, true));
+    if (failure && !text) throw mark(new AgentError(`${this.label}: ${failure}`, isTransient(failure)));
     if (!text) {
       const why = exit.stderrTail || `exit code ${exit.code ?? exit.signal}`;
-      throw new AgentError(`${this.label}: empty reply (${why.slice(-500)})`, true);
+      throw mark(new AgentError(`${this.label}: empty reply (${why.slice(-500)})`, true));
     }
     return { text, sessionId: this.sessionId, changes: [...changes], ...(usage ? { usage } : {}) };
   }

@@ -107,11 +107,21 @@ async function ensureApprovedTargets(root: string, files: string[], removal: Rea
   }
 }
 
-/** 작업 트리를 체크포인트 상태로 되돌린다. 인덱스는 건드리지 않는다. 되돌린 파일 수를 돌려준다. */
-export async function restore(cwd: string, tree: string, confirmedTree?: string): Promise<RestorePlan | undefined> {
+/** 되돌릴 계획에서 고른 파일만 남긴다(only가 없으면 전부) */
+export function limitPlan(plan: RestorePlan, only?: readonly string[]): RestorePlan {
+  if (!only) return plan;
+  const keep = new Set(only);
+  return { restore: plan.restore.filter((f) => keep.has(f)), remove: plan.remove.filter((f) => keep.has(f)) };
+}
+
+/**
+ * 작업 트리를 체크포인트 상태로 되돌린다. 인덱스는 건드리지 않는다. 되돌린 파일을 돌려준다.
+ * only를 주면 그 파일만 되돌린다(예: 에이전트가 고친 파일만. 사용자가 직접 고친 파일은 남긴다).
+ */
+export async function restore(cwd: string, tree: string, confirmedTree?: string, only?: readonly string[]): Promise<RestorePlan | undefined> {
   const current = await snapshot(cwd);
   if (!current || (confirmedTree && current !== confirmedTree)) return undefined;
-  const plan = await changesSince(cwd, tree, current);
+  const plan = limitPlan(await changesSince(cwd, tree, current), only);
   const root = await fs.realpath(cwd);
   const removal = new Set(plan.remove.map((file) => path.resolve(root, file)));
   // 파일과 디렉터리가 서로 바뀌면 Git이 인덱스에 없는 파일까지 지울 수 있다.

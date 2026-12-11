@@ -3,6 +3,7 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { readOutbox } from '../../src/runner/outbox';
 import { RunService } from '../../src/runner/runService';
 import { RunStore } from '../../src/runner/runStore';
 import { stub } from '../stubs/vscode';
@@ -32,8 +33,7 @@ describe('canvas support (TASK-3)', () => {
     await service.startRun(card.id, 'implementer', { resume: false });
     const run = await waitFor(async () => (await runsOf(card.id)).find((r) => r.status === 'ended' && r.diff !== undefined));
     expect(await service.notifyImplementer(card.id, 'broken canvas')).toBe(true);
-    const outbox = JSON.parse(await fs.readFile(path.join(repo.localDir, 'outbox', `claude-${run.toolSessionId}.json`), 'utf8'));
-    expect(outbox.messages).toEqual(['broken canvas']);
+    expect(await readOutbox(path.join(repo.localDir, 'outbox'), 'claude', run.toolSessionId!)).toEqual(['broken canvas']);
     expect(service.transcriptForSession(run.toolSessionId!)).toBe(run.transcriptPath);
   });
 

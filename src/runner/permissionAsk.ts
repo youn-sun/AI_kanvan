@@ -99,6 +99,62 @@ export function permissionDecision(input: Json, optionId: string | undefined, to
   return { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } };
 }
 
+/**
+ * Smart 모드 보호(PreToolUse Hook): Claude의 자동 판단(auto 권한 모드)은 사용자가 시킨 일이면 위험해도 실행한다.
+ * 보드가 Smart로 띄운 Claude에서만 이 환경 변수를 켜고, 아래 위험한 명령은 실행 전에 채팅에서 다시 묻는다.
+ */
+export const GUARD_ENV = 'AGENT_BOARD_GUARD';
+
+/** 되돌리기 어렵거나 저장소·컴퓨터 밖에 영향을 주는 명령. 넓게 잡는다(틀리면 한 번 더 물을 뿐이다) */
+const RISKY: RegExp[] = [
+  /\brm\s+(?:[^\n|;&]*\s)?(?:-[a-zA-Z]*[rRf]|--recursive|--force)\b/,
+  /\bgit\s+push\b[^\n|;&]*(?:\s(?:-f|--force(?:-with-lease)?|--delete|-d|--mirror|--prune)\b|\s\+\S|\s:\S)/,
+  /\bgit\s+reset\b[^\n|;&]*--hard\b/,
+  /\bgit\s+clean\b[^\n|;&]*\s-[a-zA-Z]*f/,
+  /\bgit\s+(?:checkout|restore)\b[^\n|;&]*\s(?:--\s+)?\.(?:\s|$)/,
+  /\bgit\s+branch\b[^\n|;&]*\s-(?:D|-delete\s+--force)\b/,
+  /\bgit\s+(?:reflog\s+(?:expire|delete)|filter-branch|filter-repo|update-ref\s+-d|stash\s+(?:drop|clear))\b/,
+  /\b(?:curl|wget)\b[^\n;&]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/,
+  /\b(?:curl|wget)\b[^\n;&]*\|\s*(?:python\d?|node|perl|ruby)\b/,
+  /(?:^|[\s;&|(])(?:sudo|doas|su)\s/,
+  /(?:^|[\s;&|(])(?:dd|mkfs(?:\.\w+)?|diskutil|shutdown|reboot|halt)\s/,
+  /\bch(?:mod|own)\s+(?:[^\n|;&]*\s)?-[a-zA-Z]*R/,
+  /\bfind\b[^\n|;&]*\s-(?:delete|exec\s+rm)\b/,
+  /\bxargs\b[^\n|;&]*\brm\b/,
+  /\b(?:npm|pnpm|yarn)\s+publish\b/,
+  /\bgh\s+(?:pr\s+merge|release\s+(?:create|delete)|repo\s+delete)\b/,
+  /\b(?:kubectl|terraform|docker)\s+(?:delete|destroy|apply|system\s+prune|rm|rmi)\b/,
+  /(?:^|[^<>&\d])>\s*\/(?!dev\/null\b|tmp\/)/,
+];
+
+export function isRiskyCommand(command: string): boolean {
+  return RISKY.some((r) => r.test(command));
+}
+
+/** 보호 Hook의 요청에 쓰는 버튼: 규칙을 저장할 수 없어(이미 auto가 허용한 명령이다) 이번만 허용·거부만 보인다 */
+export const GUARD_OPTIONS = ASK_OPTIONS.filter((o) => o.id !== ALLOW_ALWAYS);
+
+/** 사람의 답을 PreToolUse Hook 출력으로 바꾼다 */
+export function guardDecision(optionId: string | undefined): Json {
+  const allow = optionId === ALLOW_ONCE || optionId === ALLOW_ALWAYS;
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: allow ? 'allow' : 'deny',
+      permissionDecisionReason: allow
+        ? 'The user allowed this command in the Agent Board chat.'
+        : optionId === REJECT_ONCE
+          ? 'The user denied this command in the Agent Board chat. Do not retry it or work around it; continue without it or ask the user.'
+          : 'Nobody answered in the Agent Board chat, so this command was not run. Do not retry it or work around it; continue without it or ask the user.',
+    },
+  };
+}
+
+/** --settings로 넘기는 보호 Hook 설정(Bash에만). command는 보드의 Hook 명령이다 */
+export function guardSettings(command: string): string {
+  return JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command, timeout: PERMISSION_HOOK_TIMEOUT_SEC }] }] } });
+}
+
 /** 요청·답 파일 이름. 요청 하나에 하나씩 */
 export const requestFile = (id: string) => `${id}.request.json`;
 export const answerFile = (id: string) => `${id}.answer.json`;

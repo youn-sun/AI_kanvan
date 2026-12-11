@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { SEEN_LIMIT, replay, type AgentEvent, type RunsState } from '../core/runs';
 import type { Role, ToolId } from '../core/types';
-import { outboxFile } from './outbox';
+import { writeOutbox } from './outbox';
 import { pathExists, readTextIfExists, toJson, writeFileAtomic } from '../storage/fsutil';
 
 /** 카드를 찾아 회차로 다시 보낸 이벤트의 ID 꼬리 */
@@ -190,17 +190,13 @@ export class RunStore {
     return path.join(this.localDir, 'outbox');
   }
 
-  /** 다음 Hook 실행 때 세션에 전달할 알림을 쌓는다 (E-12). */
-  async pushOutbox(tool: ToolId, sessionId: string, message: string): Promise<void> {
-    const file = outboxFile(this.outboxDir, tool, sessionId);
-    const text = await readTextIfExists(file);
-    let messages: string[] = [];
-    try {
-      messages = text ? (JSON.parse(text) as { messages: string[] }).messages : [];
-    } catch {
-      messages = [];
-    }
-    await writeFileAtomic(file, toJson({ messages: [...messages, message] }));
+  /**
+   * 다음 Hook 실행 때 세션에 전달할 알림을 쌓는다 (E-12, 형식은 outbox.ts).
+   * id를 주면, 같은 id가 아직 outbox에 있거나 Hook이 이미 가져갔으면 다시 쓰지 않는다(메시지함을 다시 맡은 창이 같은 글을 두 번 넣지 않게).
+   * 돌려주는 값: 새로 썼으면 true, 건너뛰었으면 false.
+   */
+  pushOutbox(tool: ToolId, sessionId: string, message: string, id?: string): Promise<boolean> {
+    return writeOutbox(this.outboxDir, tool, sessionId, message, id);
   }
 
   get inboxDir(): string {

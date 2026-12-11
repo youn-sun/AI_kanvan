@@ -30,7 +30,7 @@ import type { Locale, MessageKey } from '../shared/i18n';
 import type { BoardState, CardSession, RunView, ToExtension, ToolInfo, ToWebview } from '../shared/protocol';
 import { pathExists, readTextIfExists, toJson, writeFileAtomic } from '../storage/fsutil';
 import { addToExclude, changesSince, codeRef, createWorktree, defaultWorkspace, headCommit, isTracked, mergeBase } from './git';
-import { HOOK_FILES, hookCommand, installHooks, uninstallHooks } from './hookInstall';
+import { HOOK_FILES, hookCommand, installHooks, nativeHookName, prepareNativeHook, uninstallHooks } from './hookInstall';
 import { isLinkedEvent, LINKED_SUFFIX } from './runStore';
 import { openInToolUi, resumeInTerminal } from './openSession';
 import { isProcessAlive, spawnAgent, type AgentProcess } from './process';
@@ -113,6 +113,8 @@ export class RunService implements RunsBridge, vscode.Disposable {
   private readonly orphans = new Set<string>();
   private lock: Promise<unknown> = Promise.resolve();
   private hookTools: ToolId[] = [];
+  /** 9단계: 실행되는 것을 확인한 Rust Hook(local/ 복사본). 없으면 Node Hook을 쓴다 */
+  private nativeHook?: string;
   private codeRefsAt = 0;
   private ready?: Promise<void>;
   private inboxRun?: Promise<void>;
@@ -159,6 +161,7 @@ export class RunService implements RunsBridge, vscode.Disposable {
     this.seen = await this.store.loadSeen().catch(() => ({}));
     this.hookTools = await this.loadHookTools();
     await this.refreshHookScript();
+    await this.upgradeHooks().catch(() => undefined);
     await this.detectTools();
     await this.recover();
     await this.processInbox();
@@ -1274,7 +1277,7 @@ export class RunService implements RunsBridge, vscode.Disposable {
         continue;
       }
       await addToExclude(dir, [`/${rel}`]).catch(() => undefined);
-      result.files.push(await installHooks(dir, tool, hookCommand(node, electron, this.stableHookScript, tool, this.store.inboxDir)));
+      result.files.push(await installHooks(dir, tool, hookCommand(node, electron, this.stableHookScript, tool, this.store.inboxDir, this.nativeHook)));
     }
     return result;
   }
@@ -1292,6 +1295,23 @@ export class RunService implements RunsBridge, vscode.Disposable {
     if (content !== undefined && content !== (await readTextIfExists(this.stableHookScript))) {
       await writeFileAtomic(this.stableHookScript, content);
     }
+    // Rust Hook은 확장 폴더의 bin/에 있다(dist/hook.js 옆 폴더). 이 기기용이 없으면 Node Hook만 쓴다.
+    const name = nativeHookName();
+    this.nativeHook = await prepareNativeHook(name && path.join(path.dirname(this.hookScript), '..', 'bin', name), this.store.localDir);
+  }
+
+  /**
+   * 이미 켠 Hook의 명령을 지금 쓸 Hook(Rust 또는 Node)으로 맞춘다. 레포 루트와 카드 worktree에 다시 설치하되,
+   * 내용이 같으면 파일을 쓰지 않는다(installHooks). 확장을 업데이트해 Rust Hook이 생기면 다음 시작 때 바뀐다.
+   */
+  private async upgradeHooks(): Promise<void> {
+    if (!this.hookTools.length) return;
+    const dirs = [this.board.root];
+    for (const card of this.board.allCards()) {
+      const wt = this.worktreeAbs(card);
+      if (wt && (await pathExists(wt))) dirs.push(wt);
+    }
+    for (const dir of dirs) await this.installHooksInto(dir, this.hookTools);
   }
 
   hooksInstalled(): boolean {

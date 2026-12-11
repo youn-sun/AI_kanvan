@@ -5,27 +5,38 @@ import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { ChatAgentId, ChatModelOption } from '../shared/chat';
+import { isEffort, type ChatAgentId, type ChatModelOption } from '../shared/chat';
 
 /** 별칭은 그 계열의 최신 모델을 가리킨다. */
 export const CLAUDE_MODELS: ChatModelOption[] = [
-  { id: 'fable', label: 'Fable (latest)' },
-  { id: 'opus', label: 'Opus (latest)' },
-  { id: 'sonnet', label: 'Sonnet (latest)' },
-  { id: 'haiku', label: 'Haiku (latest)' },
-  { id: 'claude-fable-5-2', label: 'Fable 5.2' },
-  { id: 'claude-opus-5-5', label: 'Opus 5.5' },
-  { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
-  { id: 'claude-haiku-5-5', label: 'Haiku 5.5' },
+  { id: 'fable', label: 'Fable (latest)', family: 'Fable' },
+  { id: 'opus', label: 'Opus (latest)', family: 'Opus' },
+  { id: 'sonnet', label: 'Sonnet (latest)', family: 'Sonnet' },
+  { id: 'haiku', label: 'Haiku (latest)', family: 'Haiku' },
+  { id: 'claude-fable-5-2', label: 'Fable 5.2', family: 'Fable', version: '5.2' },
+  { id: 'claude-opus-5-5', label: 'Opus 5.5', family: 'Opus', version: '5.5' },
+  { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', family: 'Sonnet', version: '5.5' },
+  { id: 'claude-haiku-5-5', label: 'Haiku 5.5', family: 'Haiku', version: '5.5' },
 ];
+
+/** gpt-6-luna → Luna 6. 형식이 다르면 계열 없이 둔다 */
+function codexFamily(slug: string): Pick<ChatModelOption, 'family' | 'version'> {
+  const m = /^gpt-(\d+(?:\.\d+)?)-([a-z]+)$/.exec(slug);
+  return m ? { family: m[2]![0]!.toUpperCase() + m[2]!.slice(1), version: m[1] } : {};
+}
 
 /** Codex의 models_cache.json에서 목록에 보이는 모델만 읽는다. */
 export function parseCodexModels(raw: string): ChatModelOption[] {
   try {
-    const data = JSON.parse(raw) as { models?: { slug?: string; display_name?: string; visibility?: string }[] };
+    const data = JSON.parse(raw) as {
+      models?: { slug?: string; display_name?: string; visibility?: string; supported_reasoning_levels?: (string | { effort?: string })[] }[];
+    };
     return (data.models ?? [])
       .filter((m) => m.slug && m.visibility !== 'hide')
-      .map((m) => ({ id: m.slug!, label: m.display_name || m.slug! }));
+      .map((m) => {
+        const efforts = (m.supported_reasoning_levels ?? []).map((l) => (typeof l === 'string' ? l : l?.effort)).filter(isEffort);
+        return { id: m.slug!, label: m.display_name || m.slug!, ...codexFamily(m.slug!), ...(efforts.length ? { efforts } : {}) };
+      });
   } catch {
     return [];
   }

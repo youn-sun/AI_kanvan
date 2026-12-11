@@ -11,17 +11,22 @@ import { TOOL_IDS, type ToolId } from '../core/types';
 import { AcpAgent, AcpHost } from '../orchestra/acp';
 import { CliAgent } from '../orchestra/agents';
 import { ChatRoom, ChatWorkspace } from '../orchestra/chat';
+import { inboxTarget, inboxText, type InboxDirective } from '../orchestra/inbox';
 import { CodexChatAgent } from '../orchestra/codexChat';
 import { loadConfig } from '../orchestra/config';
 import { listModels } from '../orchestra/models';
-import { AGENT_NAMES, CHAT_IMAGE_DIR, IMAGE_MIMES, MAX_IMAGE_BYTES, editorReference, imageExtension, type ChatAgentId, type ChatAgentInfo, type ChatModelOption, type ChatToExtension, type ChatToWebview } from '../shared/chat';
+import { boardHookCommand } from '../runner/hookInstall';
+import { AGENT_NAMES, APPROVAL_MODES, CHAT_IMAGE_DIR, CHAT_MODES, effortLevels, isEffort, DEFAULT_APPROVAL_MODE, IMAGE_MIMES, MAX_IMAGE_BYTES, editorReference, imageExtension, type ChatAgentId, type ChatAgentInfo, type ChatModelOption, type ChatToExtension, type ChatToWebview } from '../shared/chat';
 import { translate, type Locale } from '../shared/i18n';
 import { changesSince, restore, snapshot } from '../runner/checkpoint';
+import { applyChanges, chatWorktreePath, collectChanges, prepareWorktree, repoTop, withRootLock } from '../runner/chatWorktree';
 import { git, isTracked } from '../runner/git';
 import { resumeInTerminal } from '../runner/openSession';
-import { outboxFile } from '../runner/outbox';
+import { AgentMail } from '../runner/agentMail';
+import { dropOutbox, forgetTaken, writeOutbox } from '../runner/outbox';
+import { RunStore } from '../runner/runStore';
 import { findBinary } from '../runner/tools';
-import { readTextIfExists, toJson, writeFileAtomic } from '../storage/fsutil';
+import { readTextIfExists } from '../storage/fsutil';
 import { renderWebviewHtml } from './webviewHtml';
 import { ChatDiff } from './chatDiff';
 
@@ -77,6 +82,8 @@ export interface ChatPanelDeps {
   models: () => Partial<Record<ToolId, string>>;
   /** Cursor를 상주 ACP 프로세스로 쓴다. 지원하지 않는 CLI면 자동으로 headless 방식으로 돌아간다. 없으면 true */
   cursorAcp?: () => boolean;
+  /** 6단계: 쓰기 모드에서 에이전트마다 worktree에서 일한다. 없으면 false */
+  chatWorktrees?: () => boolean;
   /** 이 창의 대화를 저장할 파일. 없으면 기본 대화(room.json). 새 채팅 창은 각자 파일을 쓴다 */
   roomFile?: string;
   /** 창 제목. 없으면 "AI Chat" */
@@ -140,6 +147,7 @@ export class ChatPanel implements vscode.Disposable {
     this.room?.stop();
     if (this.room) this.workspace.rooms.delete(this.room);
     this.closeAcp();
+    this.agentMail?.close();
     this.chatDiff?.dispose();
     this.panel?.dispose();
     this.editorWatch.dispose();
@@ -206,22 +214,48 @@ export class ChatPanel implements vscode.Disposable {
       void vscode.window.showInformationMessage(ko ? '되돌릴 변경이 없어요.' : 'Nothing to rewind.');
       return;
     }
-    const shown = files.slice(0, 15).join('\n') + (files.length > 15 ? `\n… +${files.length - 15}` : '');
-    const ok = ko ? '되돌리기' : 'Rewind';
-    const choice = await vscode.window.showWarningMessage(
-      ko
-        ? `${AGENT_NAMES[m.from as ChatAgentId]}의 이 답 이전 상태로 파일 ${files.length}개를 되돌려요. 그 뒤에 바뀐 내용(다른 에이전트·직접 고친 것 포함)도 함께 사라져요.`
-        : `Restore ${files.length} file(s) to before this reply by ${AGENT_NAMES[m.from as ChatAgentId]}. Later changes (by other agents or you) are lost too.`,
-      { modal: true, detail: shown },
-      ok,
+    // 이 답부터 뒤의 에이전트 답들이 고쳤다고 기록한 파일. 그 밖의 변경은 사용자가 직접 고쳤거나 셸 명령이 만든 것이다.
+    const start = room.state.messages.indexOf(m);
+    const agentFiles = new Set(
+      room.state.messages
+        .slice(start)
+        .filter((x) => x.from !== 'user')
+        .flatMap((x) => x.changes ?? [])
+        .map((f) => (path.isAbsolute(f) ? path.relative(this.d.root, f) : f).split(path.sep).join('/')),
     );
-    if (choice !== ok) return;
+    const byAgents = files.filter((f) => agentFiles.has(f));
+    const others = files.filter((f) => !agentFiles.has(f));
+    const list = (fs: string[]) => fs.slice(0, 12).join('\n') + (fs.length > 12 ? `\n… +${fs.length - 12}` : '');
+    const ok = ko ? '되돌리기' : 'Rewind';
+    const onlyAgents = ko ? `AI가 고친 파일만 (${byAgents.length})` : `Only files the AI changed (${byAgents.length})`;
+    const everything = ko ? `전부 되돌리기 (${files.length})` : `Rewind everything (${files.length})`;
+    const who = AGENT_NAMES[m.from as ChatAgentId];
+    const choice = others.length
+      ? await vscode.window.showWarningMessage(
+          ko
+            ? `${who}의 이 답 이전 상태로 되돌려요. 바뀐 파일 ${files.length}개 중 ${others.length}개는 AI 기록에 없어요(직접 고쳤거나 명령이 만든 파일). 어디까지 되돌릴까요?`
+            : `Rewind to before this reply by ${who}. ${others.length} of ${files.length} changed file(s) are not in the AI's records (edited by you or created by commands). What should be rewound?`,
+          {
+            modal: true,
+            detail: `${ko ? 'AI가 고친 파일' : 'Changed by the AI'}:\n${list(byAgents) || '-'}\n\n${ko ? 'AI 기록에 없는 변경' : 'Not in the AI records'}:\n${list(others)}`,
+          },
+          ...(byAgents.length ? [onlyAgents] : []),
+          everything,
+        )
+      : await vscode.window.showWarningMessage(
+          ko ? `${who}의 이 답 이전 상태로 파일 ${files.length}개를 되돌려요.` : `Restore ${files.length} file(s) to before this reply by ${who}.`,
+          { modal: true, detail: list(files) },
+          ok,
+        );
+    if (choice !== ok && choice !== onlyAgents && choice !== everything) return;
+    const only = choice === onlyAgents ? byAgents : undefined;
     if (busy()) {
       void vscode.window.showWarningMessage(ko ? '진행 중인 답이 끝난 뒤에 되돌릴 수 있어요.' : 'Wait for running replies to finish before rewinding.');
       return;
     }
     const tree = m.checkpoint.tree;
-    const done = await this.workspace.lockRestore(() => restore(this.d.root, tree, current));
+    // 되돌리기는 worktree 반영과 같은 저장소 잠금 안에서 한다(둘 다 작업 트리를 쓴다).
+    const done = await this.workspace.lockRestore(() => withRootLock(this.d.root, () => restore(this.d.root, tree, current, only)));
     if (!done) {
       void vscode.window.showWarningMessage(ko ? '작업 트리가 바뀌었어요. 되돌릴 파일을 다시 확인해 주세요.' : 'The working tree changed. Review the files again before rewinding.');
       return;
@@ -285,7 +319,8 @@ export class ChatPanel implements vscode.Disposable {
   }
 
   private modelList(id: ChatAgentId, binary: string | undefined): Promise<ChatModelOption[]> {
-    let list = this.catalog.get(id);
+    // Codex 목록은 파일 하나라 매번 읽는다: 다시 로그인하면 쓸 수 있는 모델이 바뀐다.
+    let list = id === 'codex' ? undefined : this.catalog.get(id);
     if (!list) {
       list = listModels(id, binary).catch(() => []);
       // 빈 목록(로그인 전 등)은 다음에 다시 읽는다.
@@ -305,7 +340,13 @@ export class ChatPanel implements vscode.Disposable {
         TOOL_IDS.map(async (id, i) => {
           const list = this.modelList(id, binaries[i]);
           const ready = wait ? await list : await Promise.race([list, Promise.resolve(undefined)]);
-          return { id, installed: !!binaries[i], model: models[id], models: ready ?? this.agents.find((a) => a.id === id)?.models ?? [] };
+          return {
+            id,
+            installed: !!binaries[i],
+            model: models[id],
+            effort: this.room?.state.efforts?.[id],
+            models: ready ?? this.agents.find((a) => a.id === id)?.models ?? [],
+          };
         }),
       );
     this.agents = await build(false);
@@ -321,6 +362,13 @@ export class ChatPanel implements vscode.Disposable {
     const room = await this.ensureRoom();
     room.setModel(id, model);
     await this.detect();
+    // 새 모델이 받지 않는 생각 깊이는 기본값으로 되돌린다(받지 않는 값을 보내면 매 턴 실패한다).
+    const info = this.agents.find((a) => a.id === id);
+    const effort = room.state.efforts?.[id];
+    if (effort && info && !effortLevels(id, info.models.find((m) => m.id === info.model)).includes(effort)) {
+      room.setEffort(id, undefined);
+      await this.detect();
+    }
     this.post();
   }
 
@@ -376,42 +424,48 @@ export class ChatPanel implements vscode.Disposable {
       const room = new ChatRoom({
         cwd: this.d.root,
         file: this.d.roomFile ?? path.join(this.dir, 'room.json'),
-        makeAgent: (id, readOnly, sessionId) => this.makeAgent(id, readOnly, sessionId),
+        makeAgent: (id, readOnly, sessionId, cwd) => this.makeAgent(id, readOnly, sessionId, cwd),
         checkpoint: () => snapshot(this.d.root),
+        // 6단계: 쓰기 모드에서 에이전트마다 worktree(채팅방 + 에이전트)에서 일한다. 설정으로 켠다(기본 꺼짐).
+        worktrees: {
+          enabled: () => this.d.chatWorktrees?.() ?? false,
+          prepare: async (agent) => {
+            // 작업 폴더가 저장소의 하위 폴더여도 worktree는 저장소 전체다. 에이전트는 worktree 안의 같은 하위 폴더에서 일한다.
+            const { top, prefix } = await this.repo();
+            const wt = chatWorktreePath(this.d.root, this.roomId, agent);
+            const base = await prepareWorktree(top, wt);
+            return { cwd: prefix ? path.join(wt, prefix) : wt, base };
+          },
+          collect: (cwd, base) => collectChanges(cwd, base),
+          // 반영은 저장소 작업 트리를 쓰므로 되돌리기(복원)와 겹치지 않게 복원이 끝난 뒤 한다.
+          apply: async (base, changes, force) => {
+            await this.workspace.idleRestore();
+            // 바뀐 파일 경로는 저장소 최상위 기준이다.
+            return applyChanges((await this.repo()).top, base, changes, force);
+          },
+        },
         // 어느 창에서든 파일 복원 중이면 에이전트 시작을 미룬다.
         beforeStart: () => this.workspace.idleRestore(),
         liveReview: {
-          diff: (files) => liveDiff(this.d.root, files),
-          // 보드의 Hook 스크립트가 다음 PostToolUse 때 이 파일을 읽어 작성자 맥락에 넣는다 (runStore.pushOutbox와 같은 형식).
+          // 작성자가 worktree에서 일하면 그 worktree의 diff를 본다(아직 저장소에 반영 전이다).
+          diff: (files, cwd) => liveDiff(cwd ?? this.d.root, files),
+          // 보드의 Hook이 다음 PostToolUse 때 이 알림을 가져가 작성자 맥락에 넣는다 (outbox.ts).
           deliver: async (tool, sessionId, text) => {
-            const file = outboxFile(path.join(this.d.root, '.agent-board', 'local', 'outbox'), tool, sessionId);
-            let messages: string[] = [];
-            try {
-              messages = (JSON.parse((await readTextIfExists(file)) ?? '{}') as { messages?: string[] }).messages ?? [];
-            } catch {
-              messages = [];
-            }
-            await writeFileAtomic(file, toJson({ messages: [...messages, text] }));
+            await writeOutbox(this.outboxDir, tool, sessionId, text);
           },
           // Cursor ACP 세션에서는 Hook이 돌지 않아 작업 도중 피드백을 넣을 수 없다. 넣지 않고 "다음 요청에 전달"로 표시한다.
-          canDeliver: (tool, sessionId) => !(tool === 'cursor' && this.acp?.host.open.has(sessionId)),
-          undeliver: async (tool, sessionId) => {
-            const file = outboxFile(path.join(this.d.root, '.agent-board', 'local', 'outbox'), tool, sessionId);
-            const text = await readTextIfExists(file);
-            if (text === undefined) return 0;
-            await fs.rm(file, { force: true });
-            try {
-              return (JSON.parse(text) as { messages?: string[] }).messages?.length ?? 0;
-            } catch {
-              return 0;
-            }
-          },
+          canDeliver: (tool, sessionId) => !(tool === 'cursor' && [...this.acps.values()].some((a) => a.host.open.has(sessionId))),
+          undeliver: (tool, sessionId) => dropOutbox(this.outboxDir, tool, sessionId),
         },
+        // 8단계: `@claude inbox TASK-3: …` → 그 카드에 연결된 그 에이전트의 세션에 Hook outbox로 한 번만 전달한다.
+        mail: (d, from) => this.deliverMail(d, from),
         onChange: () => this.post(),
       });
       await room.load();
       await this.detect();
       this.room = room;
+      // 지난번에 보내지 못했거나 보내다 멈춘 메시지함 메시지를 다시 보낸다.
+      void this.retryMail().catch(() => undefined);
       // 닫히기 전이면 작업 폴더 공용 상태에 올린다. 다른 창의 되돌리기가 이 창의 진행 중인 답을 본다.
       if (!this.disposed) this.workspace.rooms.add(room);
       return room;
@@ -436,7 +490,7 @@ export class ChatPanel implements vscode.Disposable {
       return;
     }
     // ACP로 만든 Cursor 세션은 일반 채팅과 따로 저장돼 `--resume`이 못 찾을 수 있다. 알리고 고르게 한다.
-    if (id === 'cursor' && this.acp && !this.acp.host.unsupported) {
+    if (id === 'cursor' && [...this.acps.values()].some((a) => !a.host.unsupported)) {
       const anyway = translate(this.d.locale, 'chat.openTerminalAnyway');
       const pick = await vscode.window.showWarningMessage(translate(this.d.locale, 'chat.openTerminalAcp'), { modal: true }, anyway);
       if (pick !== anyway) return;
@@ -451,61 +505,160 @@ export class ChatPanel implements vscode.Disposable {
       void vscode.window.showInformationMessage(translate(this.d.locale, 'chat.openTerminalBusy', { agent: AGENT_NAMES[id] }));
       return;
     }
-    // 채팅 에이전트는 작업 폴더에서 돌므로 같은 폴더에서 열어야 CLI가 세션을 찾는다.
-    resumeInTerminal(id, binary, sessionId, this.d.root);
+    // 세션을 만든 폴더에서 열어야 CLI가 세션을 찾는다. 채팅 worktree를 쓰면 에이전트는 worktree에서 일했다.
+    resumeInTerminal(id, binary, sessionId, await this.sessionFolder(id, sessionId));
   }
 
-  /** Cursor 상주 ACP 프로세스(채팅 창마다 하나). 바이너리가 바뀌면 새로 띄운다 */
-  private acp?: { binary: string; host: AcpHost };
+  /**
+   * 세션을 만든 폴더. Claude는 ~/.claude/projects/<폴더 이름의 영숫자 밖을 -로 바꾼 것>/<세션>.jsonl에 저장하므로
+   * 저장소와 worktree 중 그 파일이 있는 쪽을 고른다. 그 밖의 CLI는 worktree가 있으면 worktree, 아니면 저장소.
+   */
+  private async sessionFolder(id: ChatAgentId, sessionId: string): Promise<string> {
+    const { prefix } = await this.repo();
+    const wtRoot = chatWorktreePath(this.d.root, this.roomId, id);
+    const worktree = prefix ? path.join(wtRoot, prefix) : wtRoot;
+    const hasWorktree = (this.d.chatWorktrees?.() ?? false) && !!(await fs.stat(worktree).catch(() => undefined))?.isDirectory();
+    if (id === 'claude') {
+      const projects = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
+      const owns = async (dir: string) => {
+        const real = await fs.realpath(dir).catch(() => dir);
+        return !!(await fs.stat(path.join(projects, real.replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`)).catch(() => undefined));
+      };
+      if (hasWorktree && (await owns(worktree))) return worktree;
+      if (await owns(this.d.root)) return this.d.root;
+    }
+    return hasWorktree ? worktree : this.d.root;
+  }
+
+  /**
+   * Cursor 상주 ACP 프로세스. 작업 폴더마다 하나(ACP 프로세스는 띄울 때 폴더가 정해진다).
+   * worktree를 쓰지 않으면 저장소 폴더 하나뿐이다. 바이너리가 바뀌면 새로 띄운다
+   */
+  private readonly acps = new Map<string, { binary: string; host: AcpHost }>();
+
+  /** 8단계 메시지함(board.db의 mail 표). 처음 쓸 때 연다 */
+  private agentMail?: AgentMail;
+
+  /**
+   * 메시지함 한 통을 그 카드에 연결된 그 에이전트의 세션(구현자 → 리뷰어 순)에 한 번만 전달한다.
+   * board.db의 mail 표에 남기고 Hook outbox로 넣는다. 받은 역할을 돌려줘 채팅에 어디로 갔는지 보이게 한다.
+   */
+  private async deliverMail(d: InboxDirective, from: 'user' | ChatAgentId): Promise<{ status: 'delivered' | 'pending' | 'failed'; error?: string; role?: string }> {
+    const store = new RunStore(path.join(this.d.root, '.agent-board', 'local'));
+    const bindings = await store.loadSessions().catch(() => ({}) as Awaited<ReturnType<RunStore['loadSessions']>>);
+    const target = inboxTarget(bindings, d);
+    if (!target) return { status: 'failed', error: translate(this.d.locale, 'chat.mailNoSession', { card: d.cardId, agent: AGENT_NAMES[d.agent] }) };
+    const role = Object.entries(bindings[d.cardId] ?? {}).find(([, b]) => b === target)?.[0];
+    if (!AgentMail.available()) return { status: 'failed', error: translate(this.d.locale, 'chat.mailUnavailable') };
+    this.agentMail ??= new AgentMail(store.localDir);
+    const id = await this.agentMail.enqueue({ tool: target.tool, sessionId: target.sessionId, text: inboxText(d, from === 'user' ? 'user' : AGENT_NAMES[from]), from });
+    // outbox에 쓰지 못하면 행은 pending으로 남고, 다음에 채팅을 열 때(retryMail) 다시 보낸다.
+    const status = await this.agentMail
+      .deliver(id, (tool, sessionId, text, mailId) => store.pushOutbox(tool, sessionId, text, mailId))
+      .catch((err: Error) => ({ error: err.message }));
+    if (typeof status !== 'string') return { status: 'pending', error: status.error, ...(role ? { role } : {}) };
+    return { status: status === 'delivered' ? 'delivered' : 'pending', ...(role ? { role } : {}) };
+  }
+
+  private get outboxDir(): string {
+    return path.join(this.d.root, '.agent-board', 'local', 'outbox');
+  }
+
+  /**
+   * 보내지 못했거나(pending) 보내던 창이 멈춘(오래된 sending) 메시지를 다시 보낸다.
+   * outbox에 이미 있거나 Hook이 이미 가져간 메시지는 다시 쓰지 않는다(outbox.ts). 그다음 필요 없어진 taken 기록을 지운다.
+   */
+  private async retryMail(): Promise<void> {
+    if (!AgentMail.available()) return;
+    const store = new RunStore(path.join(this.d.root, '.agent-board', 'local'));
+    this.agentMail ??= new AgentMail(store.localDir);
+    const mail = this.agentMail;
+    for (const id of await mail.unfinished()) {
+      await mail.deliver(id, (tool, sessionId, text, mailId) => store.pushOutbox(tool, sessionId, text, mailId)).catch(() => undefined);
+    }
+    // 아직 다시 맡을 수 있는 메시지(pending·sending)의 기록만 남긴다.
+    await forgetTaken(store.outboxDir, async (id) => {
+      const row = await mail.get(id);
+      return !!row && (row.status === 'pending' || row.status === 'sending');
+    });
+  }
 
   private closeAcp(): void {
-    this.acp?.host.dispose();
-    this.acp = undefined;
+    for (const a of this.acps.values()) a.host.dispose();
+    this.acps.clear();
   }
 
-  private async makeAgent(id: ChatAgentId, readOnly: boolean, sessionId: string | undefined) {
+  private acpFor(binary: string, cwd: string): AcpHost {
+    const cur = this.acps.get(cwd);
+    if (cur?.binary === binary) return cur.host;
+    cur?.host.dispose();
+    const host = new AcpHost(binary, cwd);
+    this.acps.set(cwd, { binary, host });
+    this.log.info(`cursor: resident ACP process (${binary} acp) in ${cwd}`);
+    return host;
+  }
+
+  /** 이 창의 채팅방 이름(worktree 경로에 쓴다). 기본 채팅은 main, 새 채팅 창은 대화 파일 이름 */
+  private repoInfo?: Promise<{ top: string; prefix: string }>;
+  /** 작업 폴더가 들어 있는 Git 저장소의 최상위와 하위 위치(한 번만 묻는다) */
+  private repo(): Promise<{ top: string; prefix: string }> {
+    this.repoInfo ??= repoTop(this.d.root).catch(() => ({ top: this.d.root, prefix: '' }));
+    return this.repoInfo;
+  }
+
+  private get roomId(): string {
+    return this.d.roomFile ? path.basename(this.d.roomFile, '.json') : 'main';
+  }
+
+  private async makeAgent(id: ChatAgentId, readOnly: boolean, sessionId: string | undefined, cwd = this.d.root) {
     const adapter = ADAPTERS[id];
     const binary = await findBinary(adapter, this.d.toolPaths()[id]);
     if (!binary) return undefined;
     const model = (await this.models())[id];
+    const effort = this.room?.state.efforts?.[id];
     if (id === 'codex' && !readOnly) {
       const store = this.d.context.globalState;
       const key = (id: string) => `codexChatApproval.${id}`;
       return new CodexChatAgent({
         binary,
-        cwd: this.d.root,
+        cwd,
+        // 채팅 첨부 이미지는 저장소의 .agent-board/local에 있다(worktree 밖).
+        imageRoot: this.d.root,
         model,
+        effort,
         sessionId,
         approvals: { has: (id) => store.get(key(id)) === true, add: (id) => store.update(key(id), true) },
       });
     }
-    const options: Record<string, string> = { ...(readOnly ? (id === 'cursor' ? { mode: 'ask' } : {}) : WRITE_OPTIONS[id]), ...(model ? { model } : {}) };
+    // 자동 판단 모드면 Claude가 안전한 작업은 스스로 허용하고 나머지만 채팅에 묻게 auto 권한 모드로 띄운다.
+    const autoClaude = id === 'claude' && !readOnly && (this.room?.state.approvalMode ?? DEFAULT_APPROVAL_MODE) === 'auto';
+    const write = autoClaude ? { ...WRITE_OPTIONS[id], permissionMode: 'auto' } : WRITE_OPTIONS[id];
+    const options: Record<string, string> = { ...(readOnly ? (id === 'cursor' ? { mode: 'ask' } : {}) : write), ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+    // Smart 모드 Claude의 위험한 명령을 다시 묻는 보호 Hook: 이 저장소에 설치된 보드의 Hook 명령을 그대로 쓴다.
+    const guardHook = autoClaude ? await boardHookCommand(path.join(this.d.root, '.claude', 'settings.local.json')) : undefined;
     const cli = () =>
       new CliAgent({
         id: 'coder',
         label: id,
         adapter,
         binary,
-        cwd: this.d.root,
+        cwd,
         readOnly,
         options,
         logDir: path.join(this.dir, 'logs'),
         sessionId,
+        guardHook,
       });
     if (id !== 'cursor' || !(this.d.cursorAcp?.() ?? true)) return cli();
-    if (this.acp?.binary !== binary) {
-      this.closeAcp();
-      this.acp = { binary, host: new AcpHost(binary, this.d.root) };
-      this.log.info(`cursor: resident ACP process (${binary} acp)`);
-    }
-    const host = this.acp.host;
+    const host = this.acpFor(binary, cwd);
     return new AcpAgent({
       id: 'coder',
       label: id,
       host,
-      cwd: this.d.root,
+      cwd,
       readOnly,
       model,
+      effort,
       sessionId,
       // ACP를 지원하지 않는 CLI면 기존 headless 방식으로 보낸다. 한 번 알리고 다시 시도하지 않는다.
       fallback: () => {
@@ -591,7 +744,15 @@ export class ChatPanel implements vscode.Disposable {
         // 확인 후에는 파일 복원이 끝나고 나서 새 에이전트 실행을 시작한다.
         // 어느 창에서든 복원 중이면 끝난 뒤에 시작한다. 기다리는 사이 창이 닫혔으면 보내지 않는다.
         await this.workspace.idleRestore();
-        if (this.disposed || !this.panel) return;
+        if (this.disposed || !this.panel) {
+          // 입력창은 이미 비워졌다. 쓴 내용을 잃지 않게 알리고 복사할 수 있게 한다.
+          const copy = translate(this.d.locale, 'chat.notSentCopy');
+          void vscode.window.showWarningMessage(translate(this.d.locale, 'chat.notSent'), copy).then((pick) => {
+            if (pick === copy) void vscode.env.clipboard.writeText(msg.text);
+          });
+          return;
+        }
+        // `@claude inbox TASK-5: …` 줄은 room.send가 나눠, 채팅 밖 세션으로 한 번만 보내고(board.db mail) 상태를 남긴다.
         room.send(msg.text, msg.agent);
         break;
       case 'select':
@@ -599,6 +760,16 @@ export class ChatPanel implements vscode.Disposable {
         break;
       case 'allowEdits':
         room.setAllowEdits(msg.on);
+        break;
+      case 'approvalMode':
+        if (APPROVAL_MODES.includes(msg.mode)) room.setApprovalMode(msg.mode);
+        break;
+      case 'chatMode':
+        if (CHAT_MODES.includes(msg.mode)) room.setChatMode(msg.mode);
+        break;
+      case 'runPlan':
+        await this.workspace.idleRestore();
+        room.runPlan(msg.id, translate(this.d.locale, 'chat.runPlanText'));
         break;
       case 'parallel':
         room.setParallel(msg.on);
@@ -609,14 +780,35 @@ export class ChatPanel implements vscode.Disposable {
       case 'stop':
         room.stop(msg.id);
         break;
-      case 'clear':
+      case 'clear': {
+        // 대화를 지우고 진행 중인 답을 멈추므로, 지울 대화가 있으면 먼저 묻는다(/clear를 실수로 보내도 잃지 않게).
+        if (room.state.messages.length) {
+          const running = room.state.messages.some((m) => m.status === 'running' || m.status === 'queued');
+          const ok = translate(this.d.locale, 'chat.clearOk');
+          const pick = await vscode.window.showWarningMessage(
+            translate(this.d.locale, running ? 'chat.clearAskRunning' : 'chat.clearAsk'),
+            { modal: true },
+            ok,
+          );
+          if (pick !== ok) break;
+        }
         await room.clear();
         break;
+      }
       case 'model':
         await this.setModel(msg.agent, msg.model);
         break;
+      case 'effort':
+        if (msg.effort === '' || isEffort(msg.effort)) {
+          room.setEffort(msg.agent, msg.effort || undefined);
+          await this.detect();
+        }
+        break;
       case 'openTerminal':
         await this.openTerminal(room, msg.agent);
+        break;
+      case 'resolveWorktree':
+        await room.resolveWorktree(msg.id, msg.action);
         break;
       case 'answerPermission':
         room.answerPermission(msg.id, msg.permissionId, msg.optionId);
@@ -674,38 +866,16 @@ export class ChatPanel implements vscode.Disposable {
         await this.insertImage(msg.name, IMAGE_MIMES[msg.mime]!, bytes);
         return;
       }
-      case 'pickImage': {
-        const picked = await vscode.window.showOpenDialog({
-          canSelectMany: true,
-          filters: { Images: [...Object.values(IMAGE_MIMES), 'jpeg'] },
-          openLabel: this.d.locale === 'ko' ? '첨부' : 'Attach',
-        });
-        for (const uri of picked ?? []) {
-          const ext = path.extname(uri.fsPath).slice(1).toLowerCase().replace('jpeg', 'jpg');
-          if (!Object.values(IMAGE_MIMES).includes(ext)) {
-            void vscode.window.showWarningMessage(translate(this.d.locale, 'chat.imageUnsupported'));
-            continue;
-          }
-          const file = await fs.open(uri.fsPath, 'r');
-          try {
-            if ((await file.stat()).size > MAX_IMAGE_BYTES) {
-              void vscode.window.showWarningMessage(translate(this.d.locale, 'chat.imageTooLarge'));
-              continue;
-            }
-            const bytes = await file.readFile();
-            if (bytes.length > MAX_IMAGE_BYTES) {
-              void vscode.window.showWarningMessage(translate(this.d.locale, 'chat.imageTooLarge'));
-              continue;
-            }
-            await this.insertImage(path.basename(uri.fsPath), ext, bytes);
-          } finally {
-            await file.close();
-          }
-        }
-        return;
-      }
       case 'openFile': {
-        const file = path.isAbsolute(msg.path) ? msg.path : path.join(this.d.root, msg.path);
+        if (typeof msg.path !== 'string' || !msg.path) break;
+        const file = path.resolve(this.d.root, msg.path);
+        // AI 답 속 링크가 작업 폴더 밖 파일(예: ~/.ssh)을 가리키면 열기 전에 묻는다.
+        const rel = path.relative(this.d.root, file);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) {
+          const open = translate(this.d.locale, 'chat.openOutsideConfirm');
+          const pick = await vscode.window.showWarningMessage(translate(this.d.locale, 'chat.openOutside', { path: file }), { modal: true }, open);
+          if (pick !== open) break;
+        }
         await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: true, viewColumn: vscode.ViewColumn.One });
         break;
       }

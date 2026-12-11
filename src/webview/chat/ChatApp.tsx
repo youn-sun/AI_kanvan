@@ -3,10 +3,14 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { AgentUsage } from '../../core/runs';
-import { AGENT_NAMES, IMAGE_MIMES, MAX_IMAGE_BYTES, chatImages, orderForPermissions, parseMentions, type ChatAgentId, type ChatAgentInfo, type ChatMessage, type ChatState, type ChatToWebview } from '../../shared/chat';
+import { AGENT_NAMES, IMAGE_MIMES, MAX_IMAGE_BYTES, CHAT_MODES, chatImages, chatModeOf, effortLevels, isUnsupportedModelError, modelMissing, orderForPermissions, parseMentions, type ChatAgentId, type ChatMode, type ChatAgentInfo, type ChatMessage, type ChatModelOption, type ChatState, type Effort, type ChatToWebview } from '../../shared/chat';
 import { translate, type Locale, type MessageKey } from '../../shared/i18n';
 import { api, send } from './api';
 import { Markdown } from './Markdown';
+import claudeIcon from './icons/claude.svg';
+import codexIcon from './icons/codex.svg';
+import cursorDarkIcon from './icons/cursor-dark.svg';
+import cursorLightIcon from './icons/cursor-light.svg';
 import { imageFiles } from './clipboard';
 import { exactSlash, slashQuery, slashSuggestions, type SlashSuggestion } from './slash';
 
@@ -26,7 +30,33 @@ const PERMISSION_KIND_LABELS: Record<string, MessageKey> = {
   reject_always: 'chat.permDenyAlways',
 };
 
+const MODE_LABELS: Record<ChatMode, MessageKey> = { ask: 'chat.modeAsk', smart: 'chat.modeSmart', nobreak: 'chat.modeNoBreak', plan: 'chat.modePlan' };
+const MODE_HINTS: Record<ChatMode, MessageKey> = {
+  ask: 'chat.modeAskHint',
+  smart: 'chat.modeSmartHint',
+  nobreak: 'chat.modeNoBreakHint',
+  plan: 'chat.modePlanHint',
+};
+
 const AGENTS: ChatAgentId[] = ['claude', 'codex', 'cursor'];
+
+/** 각 도구의 대표 아이콘(설치된 Claude Code·ChatGPT 확장과 Cursor 앱에 든 SVG). Cursor는 테마별로 다르다 */
+const AGENT_ICONS: Record<ChatAgentId, string[]> = {
+  claude: [claudeIcon],
+  codex: [codexIcon],
+  cursor: [cursorDarkIcon, cursorLightIcon],
+};
+
+function AgentIcon({ agent }: { agent: ChatAgentId }) {
+  const [dark, light] = AGENT_ICONS[agent];
+  return (
+    <span className={`agent-icon icon-${agent}`} aria-hidden>
+      {/* 빌드 때 넣은 고정 SVG라 그대로 그린다 */}
+      <span className={light ? 'icon-dark' : undefined} dangerouslySetInnerHTML={{ __html: dark! }} />
+      {light && <span className="icon-light" dangerouslySetInnerHTML={{ __html: light }} />}
+    </span>
+  );
+}
 
 /** "Bash: npm test" → ['Bash', 'npm test']. 앞부분이 도구 이름처럼 짧을 때만 나눈다 */
 function splitTitle(title: string): [string | undefined, string] {
@@ -38,6 +68,25 @@ function buttonClass(kind: string): string {
   if (kind === 'allow_once' || kind === 'allow') return 'btn btn-primary';
   if (kind.startsWith('allow')) return 'btn btn-secondary';
   return 'btn btn-danger';
+}
+
+/** 8단계: 이 메시지가 채팅 밖 세션으로 보낸 메시지함 줄의 상태 */
+function MailStatus({ m, locale }: { m: ChatMessage; locale: Locale }) {
+  if (!m.mail?.length) return null;
+  const key = { pending: 'chat.mailPending', delivered: 'chat.mailDelivered', failed: 'chat.mailFailed' } as const;
+  return (
+    <div className="mail-status">
+      {m.mail.map((x, i) => (
+        <div key={i} className="mail-line">
+          <span className={`badge mail-${x.status}`} title={x.error}>
+            {translate(locale, key[x.status], { agent: AGENT_NAMES[x.to], card: x.card })}
+            {x.role && (x.role === 'implementer' || x.role === 'reviewer') && ` · ${translate(locale, `role.${x.role}`)}`}
+          </span>
+          <span className="mail-text">{x.text}</span>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 /** 에이전트의 실행 권한 요청. 사람이 고를 때까지 에이전트는 기다린다 */
@@ -62,6 +111,9 @@ function PermissionCard({
           <path d="M8 5v3.6M8 10.6v.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
         </svg>
         <span>{t('chat.permissionAsk')}</span>
+        {permission.outside && <span className="permission-flag">{t('chat.permOutside')}</span>}
+        {permission.risky && <span className="permission-flag" title={t('chat.permRiskyHint')}>{t('chat.permRisky')}</span>}
+        {!!permission.more && <span className="permission-more">{t('chat.permMore').replace('{n}', String(permission.more))}</span>}
       </div>
       <div className="permission-body">
         {tool && <span className="permission-tool">{tool}</span>}
@@ -89,10 +141,10 @@ function PermissionCard({
 }
 /** 자동완성에 보일 멘션. 별칭(오타·한글)은 입력하면 인식만 한다. */
 const SUGGEST: { word: string; label: string; agent?: ChatAgentId }[] = [
-  { word: 'claude', label: 'Claude Code', agent: 'claude' },
+  { word: 'claude', label: 'Claude', agent: 'claude' },
   { word: 'codex', label: 'Codex (GPT)', agent: 'codex' },
   { word: 'cursor', label: 'Cursor', agent: 'cursor' },
-  { word: 'all', label: 'Claude Code · Codex · Cursor' },
+  { word: 'all', label: 'Claude · Codex · Cursor' },
 ];
 
 function elapsed(from: string, to?: string): string {
@@ -265,6 +317,7 @@ function Message({
           {withoutImageMarkdown(m.text) && <Highlighted text={withoutImageMarkdown(m.text)} />}
           <Thumbnails text={m.text} imageBase={imageBase} />
         </div>
+        <MailStatus m={m} locale={locale} />
       </div>
     );
   }
@@ -274,7 +327,7 @@ function Message({
   return (
     <div className={`msg msg-agent agent-${m.from} status-${m.status ?? 'done'}`}>
       <div className="msg-head">
-        <span className="dot" />
+        <AgentIcon agent={m.from} />
         <span className="who">{AGENT_NAMES[m.from]}</span>
         {model && <span className="model">{model}</span>}
         {m.usage && <span className="usage" title={usageSummary(m.usage, locale, true)}>{usageSummary(m.usage, locale)}</span>}
@@ -326,8 +379,14 @@ function Message({
             </button>
           </>
         )}
+        {m.plan?.ran && <span className="badge">{t('chat.planRan')}</span>}
         {!active && m.text && (
           <span className="actions">
+            {m.plan && !m.plan.ran && m.status === 'done' && (
+              <button className="link run-plan" title={t('chat.runPlanHint')} onClick={() => send({ type: 'runPlan', id: m.id })}>
+                {t('chat.runPlan')}
+              </button>
+            )}
             {m.checkpoint && !!m.changes?.length && (
               <button className="link" title={t('chat.rewindHint')} onClick={() => send({ type: 'rewind', id: m.id })}>
                 {t('chat.rewind')}
@@ -344,12 +403,32 @@ function Message({
         </div>
       )}
       {m.permission && <PermissionCard reply={m.id} permission={m.permission} t={t} onAnswer={onAnswer} />}
+      <MailStatus m={m} locale={locale} />
+      {m.worktreeApply && (
+        <div className="permission" role="group" aria-label={t('chat.worktreeConflict')}>
+          <div className="permission-head">
+            <span>{t('chat.worktreeConflict')}</span>
+          </div>
+          <div className="permission-body">
+            <pre className="permission-command">{m.worktreeApply.conflicts.join('\n')}</pre>
+          </div>
+          <div className="permission-actions">
+            <button className="btn btn-primary" onClick={() => send({ type: 'resolveWorktree', id: m.id, action: 'apply' })}>
+              {t('chat.worktreeOverwrite')}
+            </button>
+            <button className="btn" onClick={() => send({ type: 'resolveWorktree', id: m.id, action: 'discard' })}>
+              {t('chat.worktreeDiscard')}
+            </button>
+          </div>
+        </div>
+      )}
       {m.text && (
         <div className={active ? 'draft' : undefined}>
           <Markdown text={m.text} onFile={(p) => send({ type: 'openFile', path: p })} />
         </div>
       )}
       {m.error && <pre className="error">{m.error}</pre>}
+      {m.error && isUnsupportedModelError(m.error) && <p className="error-hint">{t('chat.modelUnsupported')}</p>}
       {!!m.changes?.length && (
         <div className="changes">
           <span className="label">{t('chat.changed')}</span>
@@ -374,8 +453,95 @@ function Message({
 /** 칩에 보일 짧은 모델 이름. 없으면 CLI 기본값 */
 function modelLabel(info: ChatAgentInfo | undefined, t: (k: MessageKey) => string): string {
   const id = info?.model ?? '';
-  if (!id) return t('chat.modelDefault');
-  return info?.models.find((m) => m.id === id)?.label ?? id;
+  const name = !id ? t('chat.modelDefault') : (info?.models.find((m) => m.id === id)?.label ?? id);
+  return info?.effort ? `${name} · ${info.effort}` : name;
+}
+
+/** 모델 메뉴 맨 위: 생각 깊이(에포트). "기본"은 CLI·모델 기본값 */
+function EffortRow({ info, t }: { info: ChatAgentInfo; t: (k: MessageKey) => string }) {
+  const levels = effortLevels(info.id, info.models.find((m) => m.id === info.model));
+  const pick = (effort: Effort | '') => send({ type: 'effort', agent: info.id, effort });
+  return (
+    <li className="effort-row" role="presentation" title={t('chat.effortHint')}>
+      <span className="effort-label">{t('chat.effort')}</span>
+      <span className="family-versions">
+        <button className={`version-chip${!info.effort ? ' is-current' : ''}`} onClick={() => pick('')}>
+          {t('chat.effortDefault')}
+        </button>
+        {levels.map((l) => (
+          <button key={l} className={`version-chip${info.effort === l ? ' is-current' : ''}`} onClick={() => pick(l)}>
+            {l}
+          </button>
+        ))}
+      </span>
+    </li>
+  );
+}
+
+/** 메뉴 항목(role=option)에 포커스가 있을 때 Enter·Space로 고른다(마우스 없이도 쓸 수 있게) */
+function clickOnEnter(e: KeyboardEvent<HTMLElement>): void {
+  const el = e.target as HTMLElement;
+  if ((e.key === 'Enter' || e.key === ' ') && el.getAttribute('role') === 'option') {
+    e.preventDefault();
+    el.click();
+  }
+}
+
+type ModelGroup =
+  | { kind: 'family'; family: string; latest?: ChatModelOption; versions: ChatModelOption[] }
+  | { kind: 'single'; model: ChatModelOption };
+
+/** 계열이 있는 모델은 계열 한 줄(최신 별칭 + 버전들)로 묶고, 나머지는 한 줄씩 둔다. 처음 나온 순서를 지킨다 */
+function groupModels(options: ChatModelOption[]): ModelGroup[] {
+  const groups: ModelGroup[] = [];
+  const byFamily = new Map<string, Extract<ModelGroup, { kind: 'family' }>>();
+  for (const m of options) {
+    if (!m.family) {
+      groups.push({ kind: 'single', model: m });
+      continue;
+    }
+    let g = byFamily.get(m.family);
+    if (!g) {
+      g = { kind: 'family', family: m.family, versions: [] };
+      byFamily.set(m.family, g);
+      groups.push(g);
+    }
+    if (m.version) g.versions.push(m);
+    else g.latest ??= m;
+  }
+  return groups;
+}
+
+/** 계열 한 줄: 왼쪽 이름은 최신(별칭, 없으면 가장 앞 버전), 오른쪽 칩은 그 버전 */
+function FamilyRow({
+  group,
+  current,
+  choose,
+  t,
+}: {
+  group: Extract<ModelGroup, { kind: 'family' }>;
+  current: string;
+  choose: (id: string) => void;
+  t: (k: MessageKey) => string;
+}) {
+  const head = group.latest ?? group.versions[0]!;
+  const inGroup = group.latest?.id === current || group.versions.some((v) => v.id === current);
+  return (
+    <li role="option" aria-selected={inGroup} className={`family-row${inGroup ? ' active' : ''}`}>
+      <button className="family-name" onClick={() => choose(head.id)} title={group.latest ? t('chat.modelLatestHint') : head.id}>
+        <span className="check">{inGroup ? '✓' : ''}</span>
+        <span>{group.family}</span>
+        {group.latest && <span className="muted latest-tag">{t('chat.modelLatest')}</span>}
+      </button>
+      <span className="family-versions">
+        {group.versions.map((v) => (
+          <button key={v.id} className={`version-chip${v.id === current ? ' is-current' : ''}`} onClick={() => choose(v.id)} title={v.id}>
+            {v.version}
+          </button>
+        ))}
+      </span>
+    </li>
+  );
 }
 
 /**
@@ -406,21 +572,26 @@ function ModelMenu({
     onClose();
   };
   return (
-    <ul className={`model-menu agent-${info.id}`} role="listbox" aria-label={`${AGENT_NAMES[info.id]} ${t('chat.model')}`}>
-      <li role="option" aria-selected={!current} className={!current ? 'active' : undefined} onClick={() => choose('')}>
+    <ul className={`model-menu agent-${info.id}`} role="listbox" aria-label={`${AGENT_NAMES[info.id]} ${t('chat.model')}`} onKeyDown={clickOnEnter}>
+      <EffortRow info={info} t={t} />
+      <li role="option" tabIndex={0} aria-selected={!current} className={!current ? 'active' : undefined} onClick={() => choose('')}>
         <span className="check">{!current ? '✓' : ''}</span>
         <span>{t('chat.modelDefault')}</span>
       </li>
-      {options.map((m) => (
-        <li key={m.id} role="option" aria-selected={m.id === current} className={m.id === current ? 'active' : undefined} onClick={() => choose(m.id)}>
-          <span className="check">{m.id === current ? '✓' : ''}</span>
-          <span>{m.label}</span>
-          {m.label !== m.id && <span className="muted model-id">{m.id}</span>}
-        </li>
-      ))}
+      {groupModels(options).map((g) =>
+        g.kind === 'family' ? (
+          <FamilyRow key={g.family} group={g} current={current} choose={choose} t={t} />
+        ) : (
+          <li key={g.model.id} role="option" tabIndex={0} aria-selected={g.model.id === current} className={g.model.id === current ? 'active' : undefined} onClick={() => choose(g.model.id)}>
+            <span className="check">{g.model.id === current ? '✓' : ''}</span>
+            <span>{g.model.label}</span>
+            {g.model.label !== g.model.id && <span className="muted model-id">{g.model.id}</span>}
+          </li>
+        ),
+      )}
       {!info.models.length && <li className="muted disabled">{t('chat.modelLoading')}</li>}
       <li
-        role="option"
+        role="option" tabIndex={0}
         aria-selected={false}
         className="custom"
         onClick={() => {
@@ -433,7 +604,7 @@ function ModelMenu({
       </li>
       {/* 모델 목록과 성격이 다른 동작이라 줄을 나눠 둔다. 대화가 없거나 답하는 중이면 누를 수 없다. */}
       <li
-        role="option"
+        role="option" tabIndex={0}
         aria-selected={false}
         aria-disabled={terminalBlocked}
         className={`custom terminal${terminalBlocked ? ' disabled' : ''}`}
@@ -448,6 +619,94 @@ function ModelMenu({
         <span>{t('chat.openTerminal')}</span>
       </li>
     </ul>
+  );
+}
+
+/** 모드 아이콘(16px, currentColor) */
+function ModeIcon({ mode }: { mode: ChatMode }) {
+  const common = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
+  return (
+    <svg className="mode-icon" viewBox="0 0 16 16" aria-hidden>
+      {mode === 'ask' && (
+        <>
+          <path {...common} d="M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v5a1.5 1.5 0 0 1-1.5 1.5H7l-3 2.5V11h.5" />
+          <path {...common} d="M6.6 6.1a1.4 1.4 0 1 1 2 1.3c-.4.2-.6.5-.6.9M8 9.4v.1" />
+        </>
+      )}
+      {mode === 'smart' && (
+        <>
+          <path {...common} d="M7 2.5 8.2 6 11.5 7.2 8.2 8.4 7 12 5.8 8.4 2.5 7.2 5.8 6Z" />
+          <path {...common} d="M12 2v2.5M10.8 3.2h2.4M12.5 10.5v2M11.5 11.5h2" />
+        </>
+      )}
+      {mode === 'nobreak' && <path {...common} d="M9 1.8 3.5 9h4L6.8 14.2 12.5 7h-4Z" />}
+      {mode === 'plan' && (
+        <>
+          <path {...common} d="M4 2.5h6l2.5 2.5v8.5H4Z" />
+          <path {...common} d="M6 7h4.5M6 9.5h4.5M6 12h2.5" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+/** 위쪽의 모드 메뉴. 버튼에 지금 모드를, 펼친 목록에 모드마다 한 줄 설명을 보여 준다 */
+function ModeMenu({ mode, t }: { mode: ChatMode; t: (k: MessageKey) => string }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+  return (
+    <div className="mode-menu-wrap" ref={box}>
+      <button
+        className={`mode-button mode-${mode}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={`${t('chat.mode')}: ${t(MODE_LABELS[mode])}`}
+        title={t(MODE_HINTS[mode])}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <ModeIcon mode={mode} />
+        <span>{t(MODE_LABELS[mode])}</span>
+        <span className="caret">▾</span>
+      </button>
+      {open && (
+        <ul className="mode-menu" role="listbox" aria-label={t('chat.mode')} onKeyDown={clickOnEnter}>
+          {CHAT_MODES.map((m) => (
+            <li
+              key={m}
+              role="option" tabIndex={0}
+              aria-selected={m === mode}
+              className={`mode-${m}${m === mode ? ' active' : ''}`}
+              onClick={() => {
+                send({ type: 'chatMode', mode: m });
+                setOpen(false);
+              }}
+            >
+              <ModeIcon mode={m} />
+              <span className="mode-text">
+                <span className="mode-name">{t(MODE_LABELS[m])}</span>
+                <span className="mode-desc">{t(MODE_HINTS[m])}</span>
+              </span>
+              <span className="check">{m === mode ? '✓' : ''}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 
@@ -570,6 +829,7 @@ export function ChatApp() {
   }, [state, returnTo]);
 
   const selected = state?.selected ?? 'claude';
+  const mode: ChatMode = state ? chatModeOf(state) : 'smart';
   const mentioned = useMemo(() => parseMentions(draft), [draft]);
   const draftImages = useMemo(() => chatImages(draft), [draft]);
   const targets = mentioned.length ? mentioned : [selected];
@@ -692,16 +952,14 @@ export function ChatApp() {
         <span className="presence">
           {AGENTS.map((id) => (
             <span key={id} className={`presence-item agent-${id}${runningOf(id) ? ' is-running' : ''}${installed(id) ? '' : ' is-missing'}`} title={installed(id) ? AGENT_NAMES[id] : t('chat.notInstalled')}>
-              <span className="dot" />
+              <AgentIcon agent={id} />
               {AGENT_NAMES[id]}
             </span>
           ))}
         </span>
         <span className="spacer" />
-        <label className="toggle" title={t('chat.allowEditsHint')}>
-          <input type="checkbox" checked={state?.allowEdits ?? true} onChange={(e) => send({ type: 'allowEdits', on: e.target.checked })} />
-          {t('chat.allowEdits')}
-        </label>
+        {/* 모드: 파일 수정 허용과 승인 범위를 함께 정한다 */}
+        <ModeMenu mode={mode} t={t} />
         <label className="toggle" title={t('chat.parallelHint')}>
           <input type="checkbox" checked={state?.parallel ?? true} onChange={(e) => send({ type: 'parallel', on: e.target.checked })} />
           {t('chat.parallel')}
@@ -803,12 +1061,12 @@ export function ChatApp() {
             ))}
           </ul>
         )}
-        <div className="input-box">
+        <div className={`input-box${mode === 'plan' ? ' is-plan' : ''}`}>
           <textarea
             ref={input}
             rows={3}
             value={draft}
-            placeholder={t('chat.placeholder')}
+            placeholder={mode === 'plan' ? `${t('chat.planPlaceholder')} · ${t('chat.placeholder')}` : t('chat.placeholder')}
             onChange={(e) => {
               setDraft(e.target.value);
               setCaret(e.target.selectionStart);
@@ -867,25 +1125,39 @@ export function ChatApp() {
                 const info = agents.find((a) => a.id === id);
                 return (
                   <span key={id} className="pick-wrap">
-                    <button
-                      role="radio"
-                      aria-checked={selected === id}
-                      aria-haspopup="listbox"
-                      aria-expanded={menuFor === id}
-                      disabled={!installed(id)}
-                      className={`pick agent-${id}${targets.includes(id) ? ' is-target' : ''}${selected === id ? ' is-selected' : ''}`}
-                      title={installed(id) ? translate(locale, 'chat.modelHint', { agent: AGENT_NAMES[id] }) : t('chat.notInstalled')}
-                      onClick={() => {
-                        if (selected !== id) send({ type: 'select', agent: id });
-                        // 에이전트 정보가 오기 전에는 목록을 열지 않는다(나중에 불쑥 열리지 않게).
-                        if (info?.installed) setMenuFor((open) => (open === id ? undefined : id));
-                      }}
-                    >
-                      <span className="dot" />
-                      {AGENT_NAMES[id]}
-                      {installed(id) && <span className="pick-model">{modelLabel(info, t)}</span>}
-                      {installed(id) && <span className="caret">▾</span>}
-                    </button>
+                    {/* 왼쪽(이름)은 받을 AI만 고르고, 오른쪽(모델 ▾)은 모델 메뉴를 연다 */}
+                    <span className={`pick agent-${id}${targets.includes(id) ? ' is-target' : ''}${selected === id ? ' is-selected' : ''}${installed(id) ? '' : ' is-disabled'}`}>
+                      <button
+                        role="radio"
+                        aria-checked={selected === id}
+                        disabled={!installed(id)}
+                        className="pick-agent"
+                        title={installed(id) ? AGENT_NAMES[id] : t('chat.notInstalled')}
+                        onClick={() => {
+                          if (selected !== id) send({ type: 'select', agent: id });
+                          setMenuFor(undefined);
+                        }}
+                      >
+                        <AgentIcon agent={id} />
+                        {AGENT_NAMES[id]}
+                      </button>
+                      {installed(id) && (
+                        <button
+                          className="pick-model"
+                          aria-haspopup="listbox"
+                          aria-expanded={menuFor === id}
+                          title={modelMissing(info) ? t('chat.modelMissing') : translate(locale, 'chat.modelHint', { agent: AGENT_NAMES[id] })}
+                          onClick={() => {
+                            // 에이전트 정보가 오기 전에는 목록을 열지 않는다(나중에 불쑥 열리지 않게).
+                            if (info?.installed) setMenuFor((open) => (open === id ? undefined : id));
+                          }}
+                        >
+                          {modelMissing(info) && <span className="model-missing" aria-label={t('chat.modelMissing')}>⚠</span>}
+                          {modelLabel(info, t)}
+                          <span className="caret">▾</span>
+                        </button>
+                      )}
+                    </span>
                     {menuFor === id && info?.installed && (
                       <ModelMenu
                         info={info}
@@ -903,11 +1175,8 @@ export function ChatApp() {
             <button className="link attach" title={t('chat.attachHint')} onClick={() => send({ type: 'pickFiles' })}>
               📎 {t('chat.attach')}
             </button>
-            <button className="link attach" title={t('chat.imageHint')} onClick={() => send({ type: 'pickImage' })}>
-              🖼 {t('chat.image')}
-            </button>
             {mentioned.length > 0 && <span className="muted hint">{t('chat.mentionHint')}</span>}
-            {state && !state.allowEdits && <span className="badge">{t('chat.readOnly')}</span>}
+            {state && !state.allowEdits && <span className="badge">{t('chat.modePlan')}</span>}
             <span className="spacer" />
             <span className="muted hint">{t('chat.enterHint')}</span>
             <button className="send" disabled={!draft.trim()} onClick={submit}>

@@ -7,8 +7,8 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { outboxFile } from '../runner/outbox';
-import { ASK_ENV, ASK_WAIT_MS, answerFile, permissionDecision, permissionTitle, requestFile, type AskTool } from '../runner/permissionAsk';
+import { takeOutboxSync } from '../runner/outbox';
+import { ASK_ENV, ASK_WAIT_MS, GUARD_ENV, answerFile, guardDecision, isRiskyCommand, permissionDecision, permissionTitle, requestFile, type AskTool } from '../runner/permissionAsk';
 
 const [tool, inbox] = process.argv.slice(2);
 
@@ -28,14 +28,7 @@ function deliver(input: Record<string, unknown>): void {
   const event = String(input.hook_event_name ?? '');
   const sessionId = sessionIdOf(input);
   if (!tool || !sessionId || !CONTEXT_EVENTS[tool]?.includes(event)) return;
-  const file = outboxFile(path.join(path.dirname(inbox!), 'outbox'), tool, sessionId);
-  let messages: string[];
-  try {
-    messages = (JSON.parse(readFileSync(file, 'utf8')) as { messages: string[] }).messages;
-    rmSync(file, { force: true });
-  } catch {
-    return;
-  }
+  const messages = takeOutboxSync(path.join(path.dirname(inbox!), 'outbox'), tool, sessionId);
   if (!messages.length) return;
   const text = messages.join('\n\n');
   const output = tool === 'cursor' ? { additional_context: text } : { hookSpecificOutput: { hookEventName: event, additionalContext: text } };
@@ -53,10 +46,10 @@ function parentGone(): boolean {
 }
 
 /** 채팅에 권한 요청을 올리고 답을 기다린다. 답이 없으면 거부로 돌려준다 */
-function askInChat(dir: string, input: Record<string, unknown>, id: string, askTool: AskTool): void {
+function askInChat(dir: string, input: Record<string, unknown>, id: string, askTool: AskTool, guard = false): void {
   mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, `.${id}.tmp`);
-  writeFileSync(tmp, JSON.stringify({ id, title: permissionTitle(input), input }));
+  writeFileSync(tmp, JSON.stringify({ id, title: permissionTitle(input), input, ...(guard ? { guard: true } : {}) }));
   renameSync(tmp, path.join(dir, requestFile(id)));
   const answer = path.join(dir, answerFile(id));
   const end = Date.now() + ASK_WAIT_MS;
@@ -77,7 +70,7 @@ function askInChat(dir: string, input: Record<string, unknown>, id: string, askT
   }
   rmSync(path.join(dir, requestFile(id)), { force: true });
   rmSync(answer, { force: true });
-  process.stdout.write(JSON.stringify(permissionDecision(input, optionId, askTool)));
+  process.stdout.write(JSON.stringify(guard ? guardDecision(optionId) : permissionDecision(input, optionId, askTool)));
 }
 
 const chunks: Buffer[] = [];
@@ -92,8 +85,15 @@ process.stdin.on('end', () => {
     } catch {
       return;
     }
-    const receivedAt = new Date().toISOString();
     const name = `${Date.now().toString().padStart(15, '0')}-${process.hrtime.bigint()}-${randomBytes(4).toString('hex')}`;
+    // Smart 모드 보호(PreToolUse): 보드가 켠 실행에서 위험한 명령만 채팅에 묻는다. 이 이벤트는 보드 기록에 남기지 않는다.
+    if (input.hook_event_name === 'PreToolUse') {
+      const askDir = process.env[ASK_ENV];
+      const command = (input.tool_input as { command?: unknown } | undefined)?.command;
+      if (tool === 'claude' && askDir && process.env[GUARD_ENV] === '1' && typeof command === 'string' && isRiskyCommand(command)) askInChat(askDir, input, name, 'claude', true);
+      return;
+    }
+    const receivedAt = new Date().toISOString();
     mkdirSync(inbox, { recursive: true });
     const tmp = path.join(inbox, `.${name}.tmp`);
     writeFileSync(
