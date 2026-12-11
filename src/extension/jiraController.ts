@@ -94,7 +94,7 @@ export class JiraController {
     return email && token ? { email, token } : undefined;
   }
 
-  private async request(settings: JiraSettings, creds: Credentials, method: 'GET' | 'POST', path: string, body?: unknown): Promise<unknown> {
+  private async request(settings: JiraSettings, creds: Credentials, method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<unknown> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     let res: Response;
@@ -208,6 +208,7 @@ export class JiraController {
         notes: '',
         review: false,
         deploy: false,
+        assignToMe: true,
         ...draftFromDocs(card.title, intent, spec),
       };
       this.board.post({ type: 'jiraDraft', dir, draft, types, recent });
@@ -233,15 +234,38 @@ export class JiraController {
     // 화면에서 검사했더라도 보내기 직전에 같은 규칙으로 다시 검사한다.
     if (blocking(lintTicket(draft, types))) return this.result(dir, { error: this.board.t('jira.lintBlocked') });
 
-    const post = (tasks: boolean) => this.request(settings, creds, 'POST', '/rest/api/3/issue', issuePayload(draft, settings, types, randomUUID, tasks));
+    // 담당자로 지정할 내 계정 ID. 이메일로는 지정할 수 없어서 Jira에 묻는다.
+    let me: string | undefined;
+    if (draft.assignToMe) {
+      try {
+        me = ((await this.request(settings, creds, 'GET', '/rest/api/3/myself')) as { accountId?: string } | undefined)?.accountId;
+      } catch (err) {
+        return this.result(dir, { error: (err as Error).message });
+      }
+      if (!me) return this.result(dir, { error: this.board.t('jira.noAccountId') });
+    }
+
+    const post = (tasks: boolean, assignee?: string) =>
+      this.request(settings, creds, 'POST', '/rest/api/3/issue', issuePayload(draft, settings, types, randomUUID, tasks, assignee)) as Promise<{ key?: string }>;
+    // 400은 만들어지지 않았다는 뜻이다. 체크리스트를 받지 않는 Jira면 글머리 목록으로 한 번 더 보낸다.
+    const createWith = async (assignee?: string) => {
+      try {
+        return await post(true, assignee);
+      } catch (err) {
+        if (!badRequest(err, /description/i)) throw err;
+        return await post(false, assignee);
+      }
+    };
     let created: { key?: string } | undefined;
+    // 만들기 화면에 담당자 필드가 없는 프로젝트면 담당자 없이 만들고 바로 지정한다.
+    let assignLater = false;
     try {
       try {
-        created = (await post(true)) as { key?: string };
+        created = await createWith(me);
       } catch (err) {
-        // 400은 만들어지지 않았다는 뜻이다. 체크리스트를 받지 않는 Jira면 글머리 목록으로 한 번 더 보낸다.
-        if (!(err instanceof JiraHttpError && err.status === 400 && /description/i.test(err.message))) throw err;
-        created = (await post(false)) as { key?: string };
+        if (!(me && badRequest(err, /assignee/i))) throw err;
+        assignLater = true;
+        created = await createWith(undefined);
       }
     } catch (err) {
       if (err instanceof JiraNoResponse) return this.recover(dir, draft, settings, creds);
@@ -249,6 +273,13 @@ export class JiraController {
     }
     if (!created?.key) return this.result(dir, { error: this.board.t('jira.noKey') });
     await this.link(dir, created.key);
+    if (assignLater && me) {
+      try {
+        await this.request(settings, creds, 'PUT', `/rest/api/3/issue/${encodeURIComponent(created.key)}/assignee`, { accountId: me });
+      } catch (err) {
+        void vscode.window.showWarningMessage(this.board.t('jira.assignFailed', { key: created.key, error: (err as Error).message }));
+      }
+    }
     void vscode.window.showInformationMessage(this.board.t('jira.created', { key: created.key }));
     this.result(dir, { key: created.key });
   }
@@ -291,6 +322,10 @@ export class JiraController {
     await this.board.saveCard(next);
   }
 
+}
+
+function badRequest(err: unknown, field: RegExp): boolean {
+  return err instanceof JiraHttpError && err.status === 400 && field.test(err.message);
 }
 
 function safeJson(text: string): unknown {

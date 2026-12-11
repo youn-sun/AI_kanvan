@@ -93,7 +93,7 @@ describe('JiraController', () => {
       {
         type: 'jiraDraft',
         dir: 'TASK-1',
-        draft: { ...draft, fieldValues: {}, service: '' },
+        draft: { ...draft, fieldValues: {}, service: '', assignToMe: true },
         types: [
           { id: '11323', name: '작업', fields: [{ id: 'customfield_10485', name: '업무 구분', options: [{ id: '10341', name: '기능 추가' }] }] },
           { id: '11324', name: '버그', fields: [] },
@@ -155,6 +155,43 @@ describe('JiraController', () => {
     expect(posts[0]).toContain('taskList');
     expect(posts[1]).not.toContain('taskList');
     expect(card().jira).toEqual({ key: 'FDE-17' });
+  });
+
+  it('assigns the ticket to the connected account when asked', async () => {
+    const calls = fakeJira({
+      ...META,
+      'GET /rest/api/3/myself': { status: 200, json: { accountId: 'acc-me' } },
+      'POST /rest/api/3/issue': { status: 201, json: { key: 'FDE-18' } },
+    });
+    const { jira, card } = setup();
+    await jira.handle({ type: 'jiraCreate', dir: 'TASK-1', draft: { ...draft, assignToMe: true } });
+    const body = calls.find((c) => c.method === 'POST')!.body as { fields: Record<string, unknown> };
+    expect(body.fields.assignee).toEqual({ accountId: 'acc-me' });
+    expect(card().jira).toEqual({ key: 'FDE-18' });
+
+    // 끄면 담당자를 보내지 않고 계정도 묻지 않는다.
+    const off = fakeJira({ ...META, 'POST /rest/api/3/issue': { status: 201, json: { key: 'FDE-19' } } });
+    await setup().jira.handle({ type: 'jiraCreate', dir: 'TASK-1', draft: { ...draft, assignToMe: false } });
+    expect((off.find((c) => c.method === 'POST')!.body as { fields: Record<string, unknown> }).fields.assignee).toBeUndefined();
+    expect(off.some((c) => c.url.startsWith('/rest/api/3/myself'))).toBe(false);
+  });
+
+  it('creates without the assignee and assigns afterwards when the create screen has no assignee field', async () => {
+    const calls = fakeJira({
+      ...META,
+      'GET /rest/api/3/myself': { status: 200, json: { accountId: 'acc-me' } },
+      'POST /rest/api/3/issue': [
+        { status: 400, json: { errors: { assignee: "Field 'assignee' cannot be set." } } },
+        { status: 201, json: { key: 'FDE-20' } },
+      ],
+      'PUT /rest/api/3/issue/FDE-20/assignee': { status: 204 },
+    });
+    const { jira, card } = setup();
+    await jira.handle({ type: 'jiraCreate', dir: 'TASK-1', draft: { ...draft, assignToMe: true } });
+    const posts = calls.filter((c) => c.method === 'POST').map((c) => (c.body as { fields: Record<string, unknown> }).fields.assignee);
+    expect(posts).toEqual([{ accountId: 'acc-me' }, undefined]);
+    expect(calls.find((c) => c.method === 'PUT')).toMatchObject({ url: '/rest/api/3/issue/FDE-20/assignee', body: { accountId: 'acc-me' } });
+    expect(card().jira).toEqual({ key: 'FDE-20' });
   });
 
   it('does not create again when Jira did not answer, and links the ticket if it was created', async () => {
